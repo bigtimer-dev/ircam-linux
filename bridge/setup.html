@@ -238,10 +238,11 @@ function renderStatus() {
     ? "Hotspot password: " + (st.hotspot_password || "") + " · PIN for changes from your home network: " + (st.pin || "")
     : "Changes from the home network ask for the PIN. It is shown here when you connect via the hotspot.";
   $("versions").textContent = "bridge " + (b ? b.bridge : "–") + " · netd " + st.netd;
-  $("b-dismiss").disabled = false;
+  $("b-dismiss").disabled = dismissed;
   renderWeb(b);
 }
 
+let dismissed = false;
 let webBusy = false;
 function renderWeb(b) {
   const w = st.web || {}, s = $("w-state"), btn = $("b-web");
@@ -300,7 +301,9 @@ function joinForm(ssid, secure, hidden) {
   f.addEventListener("submit", async (ev) => {
     ev.preventDefault();
     const name = hidden ? nameIn.value.trim() : ssid;
-    if (secure && pw.value.length < 8) { toast("WiFi passwords are at least 8 characters."); return; }
+    if ((secure && pw.value.length < 8) || (!secure && pw.value.length > 0 && pw.value.length < 8)) {
+      toast("WiFi passwords are at least 8 characters."); return;
+    }
     go.disabled = true;
     try {
       await api("/api/connect", { ssid: name, password: pw.value, hidden });
@@ -341,10 +344,11 @@ $("b-rescan").onclick = async (ev) => {
 };
 $("b-hidden").onclick = () => {
   const ul = $("nets"); if (ul.querySelector(".hidden-form")) return;
-  const li = el("li", { class: "hidden-form" }, joinForm("", true, true)); ul.prepend(li);
+  const li = el("li", { class: "hidden-form" }, joinForm("", false, true)); ul.prepend(li);
 };
 $("b-dismiss").onclick = async () => {
   try { await api("/api/dismiss", {}); } catch (_) {}
+  dismissed = true;
   $("b-dismiss").disabled = true;
   toast("OK — this device won't be sent to the setup page again. Open http://10.42.0.1 any time.");
 };
@@ -355,8 +359,8 @@ $("b-hsnow").onclick = async () => {
 for (const id of ["hs-ssid", "dev-name"]) $(id).addEventListener("input", (e) => { e.target.dataset.edited = "1"; });
 $("f-hotspot").onsubmit = async (ev) => {
   ev.preventDefault();
-  const ssid = $("hs-ssid").value.trim(), pw = $("hs-pw").value || (st && st.hotspot_password) || "";
-  if (pw.length < 8) { toast("Enter a new hotspot password (8–63 characters)."); return; }
+  const ssid = $("hs-ssid").value.trim(), pw = $("hs-pw").value;
+  if (pw && pw.length < 8) { toast("Hotspot password must be 8–63 characters (or leave empty to keep current)."); return; }
   try { await api("/api/hotspot", { ssid, password: pw }); delete $("hs-ssid").dataset.edited; $("hs-pw").value = "";
         toast("Hotspot saved" + (st && st.mode === "hotspot" ? "; it restarts with the new settings." : ".")); poll(); }
   catch (e) { toast(e.message); }

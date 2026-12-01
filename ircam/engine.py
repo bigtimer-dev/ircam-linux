@@ -145,6 +145,7 @@ class Engine:
         self.range_busy = False
         self._kernel = None
         self._kernel_sigma = None
+        self._pal_cache = {}
         self.alarm_sound_next = 0.0
 
     # ------------------------------------------------------------------ lifecycle
@@ -155,11 +156,30 @@ class Engine:
     def unit(self):
         return UNITS[self.s["temp_unit"]]
 
+    def _drain_cmds(self):
+        while True:
+            try:
+                self.cmds.get_nowait()
+            except queue.Empty:
+                return
+
+    def clear_plot(self):
+        with self.lock:
+            self.plot = []
+            self.plot_t0 = time.monotonic()
+
     def connect(self, source):
         self.disconnect()
-        self.source = source
         source.cam.temp_correction = float(self.s.get("temp_correction", 0.0))
-        source.open(self.log)
+        try:
+            source.open(self.log)
+        except Exception:
+            try:
+                source.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+        self.source = source
         self.frames = 0
         self.cal_fpa = source.cam.temp_fpa
         self.peak_max, self.peak_min = -1e9, 1e9
@@ -175,10 +195,10 @@ class Engine:
             self.log(f"Camera is in the {'HIGH' if hr else 'LOW'} temperature range.")
         self.notify("range", self.high_range)
         self.range_busy = False
+        self._drain_cmds()
         self.alive = True
         self.running = True
-        self.plot = []
-        self.plot_t0 = time.monotonic()
+        self.clear_plot()
         now = time.monotonic()
         self.auto_cal_next = now + self.s["auto_cal_period"] * 60
         self.drift_next = now + 1
@@ -190,6 +210,7 @@ class Engine:
         if self.thread and self.thread is not threading.current_thread():
             self.thread.join(timeout=3)
         self.thread = None
+        self._drain_cmds()
         self.stop_logging()
         self.stop_recording()
         if self.source:
@@ -250,9 +271,10 @@ class Engine:
                     self.cal_fpa = src.cam.temp_fpa
             except Exception as e:  # noqa: BLE001
                 self.log(f"Range switch failed: {e}", "error")
-            self.notify("busy", None)
-            self.notify("range", self.high_range)
-            self.range_busy = False
+            finally:
+                self.range_busy = False
+                self.notify("busy", None)
+                self.notify("range", self.high_range)
         self.submit(run)
 
     def apply_config(self, values):
@@ -333,8 +355,12 @@ class Engine:
         tmax, tmin = conv(cam.tmax_raw), conv(cam.tmin_raw)
         tcenter = conv(cam.center_raw)
         tavg = conv(int(cam.tavg_raw) if cam.pool in (C.POOL_1, C.POOL_3) else cam.tavg_raw)
-        # display orientation
-        rot = (s["rotation"] // 90) % 4
+        # display orientation + measurement snapshot taken atomically so rotation and
+        # transformed object coordinates cannot get out of sync
+        with self.lock:
+            rot = (s["rotation"] // 90) % 4
+            points, lines, rois = list(self.points), list(self.lines), list(self.rois)
+            dual_rect, zoom_rect, cursor = self.dual_rect, self.zoom_rect, self.cursor
         if rot:
             temps = np.rot90(temps, -rot)
             img_raw = np.rot90(img_raw, -rot)
@@ -372,23 +398,22 @@ class Engine:
                 self._kernel = ip.unsharp_kernel(max(0.2, min(2.0, s["sharpen_sigma"])))
             grey = ip.unsharp_sharpen(grey, self._kernel, s["sharpen_strength"], s["focus_assist"])
 
-        # palettes inside the colour bar arrows
-        main = palettes.get(s["palette"])
-        back = palettes.get(s["back_palette"])
-        dual = palettes.get(s["dual_palette"])
+        # palettes inside the colour bar arrows (cached by parameters + custom palette version)
         t_lo, t_hi = (self.tag_lo, self.tag_hi) if s["palette_range_live"] else (0.0, 1.0)
-        pal = ip.format_palette(main, s["invert_palette"], back, s["invert_back"],
-                                t_lo * ip.RES14, t_hi * ip.RES14, s["adapt_full_palette"])
         d_lo, d_hi = (self.tag_lo, self.tag_hi) if s["palette_range_dual"] else (0.0, 1.0)
-        dpal = ip.format_palette(dual, s["invert_dual"], back, s["invert_back"],
-                                 d_lo * ip.RES14, d_hi * ip.RES14, s["adapt_full_palette"])
+        pal = self._formatted_palette("main", s["palette"], s["invert_palette"],
+                                      s["back_palette"], s["invert_back"],
+                                      int(t_lo * ip.RES14), int(t_hi * ip.RES14), s["adapt_full_palette"])
+        dpal = self._formatted_palette("dual", s["dual_palette"], s["invert_dual"],
+                                       s["back_palette"], s["invert_back"],
+                                       int(d_lo * ip.RES14), int(d_hi * ip.RES14), s["adapt_full_palette"])
         factor = 1
         g = grey
         if s["ultra_resolution"]:
             factor = 2
             g = ip.bilinear(grey, factor)
-        if s["dual_palette_box"] and self.dual_rect:
-            x, y, rw, rh = self.dual_rect
+        if s["dual_palette_box"] and dual_rect:
+            x, y, rw, rh = dual_rect
             rgb = ip.apply_dual_palette(g, pal, dpal, (x * factor, y * factor, rw * factor, rh * factor))
         else:
             rgb = ip.apply_palette(g, pal)
@@ -397,10 +422,20 @@ class Engine:
                           tmax=tmax, tmin=tmin, tcenter=tcenter, tavg=tavg, max_pos=max_pos,
                           min_pos=min_pos, center_pos=center_pos, bar_lo=lo, bar_hi=hi,
                           palette=pal, dual_palette=dpal, frame_no=self.frames)
-        self._measure(res)
+        self._measure(res, points, lines, rois, zoom_rect, cursor)
         if s["histogram"]:
             self._histogram(res)
         return res
+
+    def _formatted_palette(self, slot, name, inv, back_name, back_inv, lo, hi, adapt_full):
+        key = (name, inv, back_name, back_inv, lo, hi, adapt_full, palettes.version())
+        cached = self._pal_cache.get(slot)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        pal = ip.format_palette(palettes.get(name), inv, palettes.get(back_name), back_inv,
+                                lo, hi, adapt_full)
+        self._pal_cache[slot] = (key, pal)
+        return pal
 
     def _clip_pt(self, x, y, w, h):
         return int(min(max(0, round(x)), w - 1)), int(min(max(0, round(y)), h - 1))
@@ -420,12 +455,9 @@ class Engine:
             m.profile = a
         return m
 
-    def _measure(self, r):
+    def _measure(self, r, points, lines, rois, zoom, cursor):
         temps = r.temps
         h, w = temps.shape
-        with self.lock:
-            points, lines, rois = list(self.points), list(self.lines), list(self.rois)
-            zoom, cursor = self.zoom_rect, self.cursor
         for (x, y) in points:
             px, py = self._clip_pt(x, y, w, h)
             r.points.append((x, y, float(temps[py, px])))
@@ -488,29 +520,37 @@ class Engine:
         self.peak_max = max(self.peak_max, r.tmax)
         self.peak_min = min(self.peak_min, r.tmin)
         # 2D plot: only collected while the plot is shown
-        if s["plot_visible"]:
-            sets = s["plot_sets"]
-            vals = [r.sources.get(ps["source"], float("nan")) if ps["enabled"] else None for ps in sets]
-            self.plot.append((now - self.plot_t0, vals))
-            horizon = max(5, s["plot_seconds"])
-            while self.plot and self.plot[0][0] < (now - self.plot_t0) - horizon:
-                self.plot.pop(0)
-        elif self.plot:
-            self.plot = []
+        with self.lock:
+            if s["plot_visible"]:
+                sets = s["plot_sets"]
+                vals = [r.sources.get(ps["source"], float("nan")) if ps["enabled"] else None for ps in sets]
+                t = now - self.plot_t0
+                self.plot.append((t, vals))
+                horizon = max(5, s["plot_seconds"])
+                cutoff = t - horizon
+                if self.plot and self.plot[0][0] < cutoff:
+                    idx = 0
+                    while idx < len(self.plot) and self.plot[idx][0] < cutoff:
+                        idx += 1
+                    del self.plot[:idx]
+            elif self.plot:
+                self.plot = []
         # alarms
         r.alarms = self._alarms(r, now)
         # data logging
-        if self.logging and now >= self.log_next:
-            self._log_row(r)
-            self.log_next += s["log_interval"]
-            if self.log_next < now:
-                self.log_next = now + s["log_interval"]
+        with self.lock:
+            if self.logging and now >= self.log_next:
+                self._log_row(r)
+                self.log_next += s["log_interval"]
+                if self.log_next < now:
+                    self.log_next = now + s["log_interval"]
         # recording
-        if self.recording and now >= self.rec_next:
-            self.rec_next += 1.0 / max(0.1, s["record_fps"])
-            if self.rec_next < now:
-                self.rec_next = now + 1.0 / max(0.1, s["record_fps"])
-            self._record_frame(r)
+        with self.lock:
+            if self.recording and now >= self.rec_next:
+                self.rec_next += 1.0 / max(0.1, s["record_fps"])
+                if self.rec_next < now:
+                    self.rec_next = now + 1.0 / max(0.1, s["record_fps"])
+                self._record_frame(r)
         # periodic triggers
         if s["triggers_running"]:
             for i, t in enumerate(s["triggers"]):
@@ -571,31 +611,35 @@ class Engine:
 
     # ------------------------------------------------------------------ data logging
     def start_logging(self):
-        if self.logging:
-            self.log("Data logging is already running!", "warning")
-            return
-        s = self.s
-        sets = [ps for ps in s["plot_sets"] if ps["enabled"]]
-        if not sets:
-            self.log("Enable at least one 2D plot data set to log.", "warning")
-            return
-        d = s["log_delimiter"]
-        path = Path(s["log_dir"]) / f"DataLogSession_{timestamp()}.txt"
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            self.log_file = open(path, "w", encoding="utf-8")
-        except OSError as e:
-            self.log(f"Cannot create the log file: {e}", "error")
-            return
-        self.log_file.write(d.join(["Sample", "Time(ms)"] + [ps["source"] for ps in sets]) + "\n")
-        self.log_file.flush()
-        self.log_sets = [ps["source"] for ps in sets]
-        self.log_sample = 0
-        self.log_elapsed_ms = 0
-        self.log_duration_ms = int((s["log_hours"] * 3600 + s["log_minutes"] * 60 + s["log_seconds"]) * 1000)
-        self.log_next = time.monotonic()
-        self.log_path = path
-        self.logging = True
+        with self.lock:
+            if not self.source:
+                self.log("Connect a camera before starting data logging.", "warning")
+                return
+            if self.logging:
+                self.log("Data logging is already running!", "warning")
+                return
+            s = self.s
+            sets = [ps for ps in s["plot_sets"] if ps["enabled"]]
+            if not sets:
+                self.log("Enable at least one 2D plot data set to log.", "warning")
+                return
+            d = s["log_delimiter"]
+            path = Path(s["log_dir"]) / f"DataLogSession_{timestamp()}.txt"
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                self.log_file = open(path, "w", encoding="utf-8")
+            except OSError as e:
+                self.log(f"Cannot create the log file: {e}", "error")
+                return
+            self.log_file.write(d.join(["Sample", "Time(ms)"] + [ps["source"] for ps in sets]) + "\n")
+            self.log_file.flush()
+            self.log_sets = [ps["source"] for ps in sets]
+            self.log_sample = 0
+            self.log_elapsed_ms = 0
+            self.log_duration_ms = int((s["log_hours"] * 3600 + s["log_minutes"] * 60 + s["log_seconds"]) * 1000)
+            self.log_next = time.monotonic()
+            self.log_path = path
+            self.logging = True
         self.log(f"Data logging has started: {path}", "success")
         self.notify("logging", True)
 
@@ -611,14 +655,19 @@ class Engine:
             self.stop_logging()
 
     def stop_logging(self):
-        if not self.logging:
-            return
-        self.logging = False
-        try:
-            self.log_file.close()
-        except OSError:
-            pass
-        self.log(f"Data logging session has stopped ({self.log_sample} samples).", "warning")
+        with self.lock:
+            if not self.logging:
+                return
+            self.logging = False
+            f = self.log_file
+            self.log_file = None
+            samples = self.log_sample
+        if f is not None:
+            try:
+                f.close()
+            except OSError:
+                pass
+        self.log(f"Data logging session has stopped ({samples} samples).", "warning")
         self.notify("logging", False)
 
     # ------------------------------------------------------------------ files
@@ -673,30 +722,41 @@ class Engine:
 
     # ------------------------------------------------------------------ recording
     def start_recording(self):
-        if self.recording or not self.latest:
-            return
-        s = self.s
-        out = Path(s["video_dir"])
-        try:
-            out.mkdir(parents=True, exist_ok=True)
-        except OSError as e:
-            self.log(f"Cannot create {out}: {e}", "error")
-            return
-        stamp = timestamp()
-        fps = float(s["record_fps"])
-        r = self.latest
-        try:
-            self.rec_video = rawfiles.VideoWriter(out / f"Recording_{stamp}", r.rgb.shape[1], r.rgb.shape[0], fps)
-            if s["record_raw"] and self.source.live:
-                d = self.raw_snapshot_bytes()
-                _, w, h = d
-                self.rec_raw = rawfiles.AviWriter(out / f"RAWRecording_{stamp}.avi", w, h, fps)
-        except OSError as e:
-            self.log(f"Cannot start recording: {e}", "error")
-            return
-        self.rec_frames = 0
-        self.rec_next = time.monotonic()
-        self.recording = True
+        with self.lock:
+            if self.recording or not self.latest:
+                return
+            s = self.s
+            out = Path(s["video_dir"])
+            try:
+                out.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                self.log(f"Cannot create {out}: {e}", "error")
+                return
+            stamp = timestamp()
+            fps = float(s["record_fps"])
+            r = self.latest
+            rec_video = rec_raw = None
+            try:
+                rec_video = rawfiles.VideoWriter(out / f"Recording_{stamp}", r.rgb.shape[1], r.rgb.shape[0], fps)
+                if s["record_raw"] and self.source and self.source.live:
+                    d = self.raw_snapshot_bytes()
+                    if d is None:
+                        raise OSError("no raw frame available yet")
+                    _, w, h = d
+                    rec_raw = rawfiles.AviWriter(out / f"RAWRecording_{stamp}.avi", w, h, fps)
+            except OSError as e:
+                for wr in (rec_video, rec_raw):
+                    if wr is not None:
+                        try:
+                            wr.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                self.log(f"Cannot start recording: {e}", "error")
+                return
+            self.rec_video, self.rec_raw = rec_video, rec_raw
+            self.rec_frames = 0
+            self.rec_next = time.monotonic()
+            self.recording = True
         self.log(f"Recording started ({out}).", "success")
         self.notify("recording", True)
 
@@ -714,17 +774,20 @@ class Engine:
             self.stop_recording()
 
     def stop_recording(self):
-        if not self.recording:
-            return
-        self.recording = False
+        with self.lock:
+            if not self.recording:
+                return
+            self.recording = False
+            writers = (self.rec_video, self.rec_raw)
+            self.rec_video = self.rec_raw = None
+            frames = self.rec_frames
         paths = []
-        for wr in (self.rec_video, self.rec_raw):
+        for wr in writers:
             if wr is not None:
                 try:
                     wr.close()
                     paths.append(getattr(wr, "path", None) or wr.f.name)
                 except Exception as e:  # noqa: BLE001
                     self.log(f"Error closing the video file: {e}", "error")
-        self.rec_video = self.rec_raw = None
-        self.log(f"Recording stopped, {self.rec_frames} frames: " + ", ".join(str(p) for p in paths), "success")
+        self.log(f"Recording stopped, {frames} frames: " + ", ".join(str(p) for p in paths), "success")
         self.notify("recording", False)

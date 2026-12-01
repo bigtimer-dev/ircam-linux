@@ -27,9 +27,11 @@ def agc_linear(values, max_in, min_in, max_out=RES14, min_out=0):
 
 def unsharp_kernel(sigma):
     """RMH_ImageProcessing_GenerateUnsharpKernelMask (3x3)."""
+    sigma = max(float(sigma), 0.1)
     g = (1 / (2 * np.pi * sigma ** 2)) * np.exp(-(_K3X ** 2 + _K3Y ** 2) / (2 * sigma ** 2))
     # the original rescales with the running minimum; the result is normalised later anyway
-    return (g / g.min()).reshape(3, 3)
+    m = g.min()
+    return (g / m if m > 0 else g).reshape(3, 3)
 
 
 def unsharp_sharpen(img, kernel, strength, output_mask=False, resolution=RES14):

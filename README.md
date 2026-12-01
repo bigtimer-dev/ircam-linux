@@ -25,7 +25,7 @@ Or run it from the checkout without installing: `python3 -m ircam` (`--demo` add
 - `libusb-1.0`: needed for P2 Pro range switching and for the Thermal Master P3.
 
 Your user must be in the `video` group. The installer offers a udev rule
-(`data/99-ircam-linux.rules`) that gives that group raw USB access to the P2 Pro and P3.
+(`data/70-ircam-linux.rules`) that gives logged-in users and that group raw USB access to the P2 Pro and P3.
 
 ## Supported cameras
 

@@ -32,6 +32,7 @@ class LiveView(Gtk.DrawingArea):
         self.drag = None
         self.selected = None
         self.mouse = None
+        self._cursor_name = None
         if zoom:
             return
         drag = Gtk.GestureDrag(button=1)
@@ -70,6 +71,8 @@ class LiveView(Gtk.DrawingArea):
         if r is None:
             return None
         ox, oy, dw, dh = self.image_rect(self.get_width(), self.get_height(), r)
+        if dw <= 0 or dh <= 0:
+            return None
         return (x - ox) / dw * r.width, (y - oy) / dh * r.height
 
     def to_widget(self, ix, iy, rect, r):
@@ -97,12 +100,17 @@ class LiveView(Gtk.DrawingArea):
         eng = self.app.engine
         rect = self.image_rect(w, h, r)
         ox, oy, dw, dh = rect
+        if dw <= 0 or dh <= 0:
+            return
         surf = rgb_surface(r.rgb)
         cr.save()
         cr.rectangle(ox, oy, dw, dh)
         cr.clip()
         if self.zoom and eng.zoom_rect:
             zx, zy, zw, zh = eng.zoom_rect
+            if zw <= 0 or zh <= 0:
+                cr.restore()
+                return
             sx, sy = dw / (zw * r.scale), dh / (zh * r.scale)
             cr.translate(ox, oy)
             cr.scale(sx, sy)
@@ -120,23 +128,25 @@ class LiveView(Gtk.DrawingArea):
                 label(cr, 6, 6, f"ZOOM  max {fmt_t(z.max, r.unit)}  min {fmt_t(z.min, r.unit)}  avg {fmt_t(z.avg, r.unit)}",
                       s["colors"]["zoom"], bg=True, size=12)
             return
-        self.draw_overlays(cr, w, h, r, rect)
-        st = []
-        if not eng.running and eng.source and eng.source.live:
-            st.append("PAUSED")
-        if eng.recording:
-            st.append("● REC")
-        if eng.logging:
-            st.append("● LOG")
-        if st:
-            label(cr, w - 6, 6, "   ".join(st), "#ff5050", size=13, anchor="right")
+        self.draw_overlays(cr, w, h, r, rect, interactive=interactive)
+        if interactive:
+            st = []
+            if not eng.running and eng.source and eng.source.live:
+                st.append("PAUSED")
+            if eng.recording:
+                st.append("● REC")
+            if eng.logging:
+                st.append("● LOG")
+            if st:
+                label(cr, w - 6, 6, "   ".join(st), "#ff5050", size=13, anchor="right")
 
-    def draw_overlays(self, cr, w, h, r, rect):
+    def draw_overlays(self, cr, w, h, r, rect, interactive=True):
         s = self.app.settings
         eng = self.app.engine
         col = s["colors"]
         bg = s["label_background"]
         unit = r.unit
+        selected = self.selected if interactive else None
         P = lambda ix, iy: self.to_widget(ix + 0.5, iy + 0.5, rect, r)
         bounds = (w, h)
         cr.set_line_width(1.5)
@@ -186,7 +196,7 @@ class LiveView(Gtk.DrawingArea):
                 x, y, bw, bh = eng.dual_rect
                 x0, y0 = self.to_widget(x, y, rect, r)
                 x1, y1 = self.to_widget(x + bw, y + bh, rect, r)
-                set_color(cr, "#ffffff" if self.selected == ("dual", 0) else col["dual"])
+                set_color(cr, "#ffffff" if selected == ("dual", 0) else col["dual"])
                 cr.set_line_width(1.5)
                 cr.rectangle(x0, y0, x1 - x0, y1 - y0)
                 cr.stroke()
@@ -196,7 +206,7 @@ class LiveView(Gtk.DrawingArea):
                 x, y, bw, bh = rc
                 x0, y0 = self.to_widget(x, y, rect, r)
                 x1, y1 = self.to_widget(x + bw, y + bh, rect, r)
-                sel = self.selected == ("roi", i)
+                sel = selected == ("roi", i)
                 set_color(cr, "#000000", 0.5)
                 cr.set_line_width(3.5)
                 cr.rectangle(x0, y0, x1 - x0, y1 - y0)
@@ -217,7 +227,7 @@ class LiveView(Gtk.DrawingArea):
             for i, (ln, m) in enumerate(zip(list(eng.lines), r.lines)):
                 x0, y0 = self.to_widget(ln[0] + 0.5, ln[1] + 0.5, rect, r)
                 x1, y1 = self.to_widget(ln[2] + 0.5, ln[3] + 0.5, rect, r)
-                sel = self.selected == ("line", i)
+                sel = selected == ("line", i)
                 set_color(cr, "#000000", 0.5)
                 cr.set_line_width(4)
                 cr.move_to(x0, y0)
@@ -419,13 +429,17 @@ class LiveView(Gtk.DrawingArea):
             cursor = {"move": "move", "p0": "crosshair", "p1": "crosshair", "n": "n-resize", "s": "s-resize",
                       "e": "e-resize", "w": "w-resize", "ne": "ne-resize", "nw": "nw-resize",
                       "se": "se-resize", "sw": "sw-resize"}.get(part, "default")
-        self.set_cursor(Gdk.Cursor.new_from_name(cursor, None) if cursor else None)
+        if cursor != self._cursor_name:
+            self._cursor_name = cursor
+            self.set_cursor(Gdk.Cursor.new_from_name(cursor, None) if cursor else None)
         if self.app.settings["track_cursor"]:
             self.queue_draw()
 
     def _leave(self, c):
         self.mouse = None
         self.app.engine.cursor = None
+        if self.app.settings["track_cursor"]:
+            self.queue_draw()
 
     def _scroll(self, c, dx, dy):
         if self.app.settings["wheel_rotates"]:
@@ -437,7 +451,9 @@ class LiveView(Gtk.DrawingArea):
     def add_point(self):
         eng = self.app.engine
         r = eng.latest
-        if r is None or len(eng.points) >= E.MAX_POINTS:
+        if r is None:
+            return
+        if len(eng.points) >= E.MAX_POINTS:
             self.app.log(f"Maximum {E.MAX_POINTS} temperature points.", "warning")
             return
         n = len(eng.points)
@@ -447,7 +463,9 @@ class LiveView(Gtk.DrawingArea):
     def add_line(self):
         eng = self.app.engine
         r = eng.latest
-        if r is None or len(eng.lines) >= E.MAX_LINES:
+        if r is None:
+            return
+        if len(eng.lines) >= E.MAX_LINES:
             self.app.log(f"Maximum {E.MAX_LINES} temperature lines.", "warning")
             return
         n = len(eng.lines)
@@ -458,7 +476,9 @@ class LiveView(Gtk.DrawingArea):
     def add_roi(self):
         eng = self.app.engine
         r = eng.latest
-        if r is None or len(eng.rois) >= E.MAX_ROIS:
+        if r is None:
+            return
+        if len(eng.rois) >= E.MAX_ROIS:
             self.app.log(f"Maximum {E.MAX_ROIS} regions of interest.", "warning")
             return
         n = len(eng.rois)

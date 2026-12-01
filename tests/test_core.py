@@ -189,6 +189,50 @@ class Files(unittest.TestCase):
         time.sleep(0.3)
         self.assertFalse(self.e.high_range)
 
+    def test_start_logging_requires_connection(self):
+        self.e.start_logging()
+        self.assertFalse(self.e.logging)
+
+    def test_failed_connect_clears_source_and_closes(self):
+        class FailingSource(DemoSource):
+            closed = False
+
+            def open(self, log):
+                raise RuntimeError("boom")
+
+            def close(self):
+                self.closed = True
+
+        src = FailingSource()
+        with self.assertRaises(RuntimeError):
+            self.e.connect(src)
+        self.assertIsNone(self.e.source)
+        self.assertTrue(src.closed)
+
+    def test_avi_header_strh_length_and_invalid_close(self):
+        import struct
+        out = Path(self.s["video_dir"])
+        path = out / "hdr.avi"
+        wr = rawfiles.AviWriter(path, 8, 6, 10.0)
+        frame = bytes(8 * 6 * 3)
+        for _ in range(3):
+            wr.write(frame)
+        wr.close()
+        data = path.read_bytes()
+        avih_total = struct.unpack_from("<I", data, 12 + 8 + 4 + 8 + 16)[0]
+        strh_len = struct.unpack_from("<I", data, 12 + 8 + 4 + 8 + 56 + 12 + 8 + 32)[0]
+        self.assertEqual(avih_total, 3)
+        self.assertEqual(strh_len, 3)
+        bad = out / "bad.avi"
+        bad.write_bytes(b"NOT_AN_AVI")
+        with self.assertRaises(ValueError):
+            rawfiles.AviReader(bad)
+
+    def test_unsharp_kernel_nonpositive_sigma(self):
+        k = ip.unsharp_kernel(0.0)
+        self.assertEqual(k.shape, (3, 3))
+        self.assertTrue(np.all(np.isfinite(k)))
+
 
 class Sources(unittest.TestCase):
     def test_source_list(self):

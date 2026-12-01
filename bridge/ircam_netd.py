@@ -20,6 +20,7 @@ import logging
 import os
 import re
 import secrets
+import signal
 import socket
 import string
 import subprocess
@@ -76,8 +77,11 @@ def save_config(path, cfg):
     try:
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps(cfg, indent=2))
-        os.chmod(tmp, 0o600)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, json.dumps(cfg, indent=2).encode())
+        finally:
+            os.close(fd)
         os.replace(tmp, p)
     except OSError as e:
         log.error("cannot save %s: %s", path, e)
@@ -223,8 +227,8 @@ class NM:
             return 0
 
     def set_hostname(self, name):
-        subprocess.run(["hostnamectl", "set-hostname", name], check=False)
-        subprocess.run(["systemctl", "restart", "avahi-daemon"], check=False)
+        subprocess.run(["hostnamectl", "set-hostname", name], check=False, timeout=15)
+        subprocess.run(["systemctl", "restart", "avahi-daemon"], check=False, timeout=15)
 
 
 class FakeNM:
@@ -321,19 +325,30 @@ class WebService:
             return 1, str(e)
 
     def state(self):
-        if self._cache and time.monotonic() - self._cache_t < 2:
-            return self._cache
-        installed = self._systemctl("cat")[0] == 0
-        st = {"enabled": self._systemctl("is-enabled")[0] == 0,
-              "active": self._systemctl("is-active")[0] == 0, "port": self.port}
-        if not installed:
-            st["missing"] = True
-        self._cache, self._cache_t = st, time.monotonic()
-        return st
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            lock = self._lock = threading.Lock()
+        with lock:
+            if self._cache and time.monotonic() - self._cache_t < 5:
+                return self._cache
+            rc, out = self._systemctl("show", "-p", "LoadState,UnitFileState,ActiveState")
+            props = dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln) if rc == 0 else {}
+            installed = props.get("LoadState") not in (None, "", "not-found")
+            st = {"enabled": props.get("UnitFileState") in ("enabled", "enabled-runtime", "static"),
+                  "active": props.get("ActiveState") in ("active", "reloading"), "port": self.port}
+            if not installed:
+                st["missing"] = True
+            self._cache, self._cache_t = st, time.monotonic()
+            return st
 
     def set(self, enable):
         rc, out = self._systemctl("enable" if enable else "disable", "--now")
-        self._cache = None
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                self._cache = None
+        else:
+            self._cache = None
         return rc == 0, out
 
 
@@ -448,14 +463,13 @@ class Manager:
             self.lock.release()
 
     def _hotspot_idle_retry(self, now):
-        if now < self.hold_until or not self.nm.saved():
-            self.idle_since = None
-            return
-        if self.nm.stations():
+        if now < self.hold_until or self.nm.stations():
             self.idle_since = None
             return
         self.idle_since = self.idle_since or now
         if now - self.idle_since < self.cfg["idle_retry_s"] or now - self.last_retry < self.cfg["retry_every_s"]:
+            return
+        if not self.nm.saved():
             return
         self.last_retry = now
         log.info("hotspot idle; looking for saved networks")
@@ -540,7 +554,7 @@ class Manager:
     def bridge_status(self):
         try:
             st = json.loads(Path(self.status_path).read_text())
-            if time.time() - st.get("time", 0) < 10:
+            if abs(time.time() - st.get("time", 0)) < 10:
                 return st
         except (OSError, ValueError):
             pass
@@ -580,6 +594,7 @@ class Web(http.server.ThreadingHTTPServer):
         self.mgr, self.page, self.fake = mgr, page, fake
         self.dismissed = set()                # hotspot clients that chose "just use the hotspot"
         self.pin_fails = {}                   # ip -> (count, first_time)
+        self.pin_lock = threading.Lock()
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -595,7 +610,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     @property
     def via_hotspot(self):
-        return self.ip.startswith(AP_NET) or (self.server.fake and self.ip == "127.0.0.1")
+        on_ap = self.server.mgr.st.get("connection") == HOTSPOT_CON
+        return (self.ip.startswith(AP_NET) and on_ap) or (self.server.fake and self.ip == "127.0.0.1")
 
     def _send(self, code, ctype, body, extra=None):
         self.send_response(code)
@@ -649,24 +665,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
     # POST ------------------------------------------------------------------------------
     def _authorized(self):
         if self.via_hotspot:
-            return True                        # the hotspot itself is WPA2-protected
-        fails = self.server.pin_fails
-        n, t0 = fails.get(self.ip, (0, 0))
-        if n >= 5 and time.monotonic() - t0 < 60:
-            return False
-        pin = self.headers.get("X-PIN", "")
-        if secrets.compare_digest(pin.encode(), self.server.mgr.cfg["pin"].encode()):
-            fails.pop(self.ip, None)
-            return True
-        fails[self.ip] = (n + 1, t0 if n and time.monotonic() - t0 < 60 else time.monotonic())
-        return False
+            return "ok"                        # the hotspot itself is WPA2-protected
+        now = time.monotonic()
+        with self.server.pin_lock:
+            fails = self.server.pin_fails
+            n, t0 = fails.get(self.ip, (0, 0.0))
+            if now - t0 >= 60:
+                n = 0
+            if n >= 5:
+                return "locked"
+            pin = self.headers.get("X-PIN", "")
+            if secrets.compare_digest(pin.encode(), self.server.mgr.cfg["pin"].encode()):
+                fails.pop(self.ip, None)
+                return "ok"
+            fails[self.ip] = (n + 1, t0 if n else now)
+            return "denied"
 
     def do_POST(self):
         if self.via_hotspot and not self._is_own_host():
             return self._captive()
         try:
             n = int(self.headers.get("Content-Length") or 0)
-            body = json.loads(self.rfile.read(min(n, 8192)) or b"{}") if n else {}
+            if n < 0:
+                raise ValueError
+            if n > 8192:
+                return self._json({"error": "request too large"}, 413)
+            body = json.loads(self.rfile.read(n) or b"{}") if n else {}
             if not isinstance(body, dict):
                 raise ValueError
         except ValueError:
@@ -687,7 +711,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if not ok:
                 return self._json({"error": "Could not switch the browser viewer: " + out[-160:]}, 500)
             return self._json({"ok": True, "web": mgr.web.state()})
-        if not self._authorized():
+        auth = self._authorized()
+        if auth == "locked":
+            return self._json({"error": "Too many wrong PIN attempts; try again in a minute."}, 429)
+        if auth != "ok":
             return self._json({"error": "PIN required (shown on the setup page when you are on the hotspot)"}, 403)
         if path == "/api/connect":
             ssid, psk = body.get("ssid"), body.get("password", "")
@@ -703,7 +730,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             ok = mgr.forget(str(body.get("name", "")))
             return self._json({"ok": ok}, 200 if ok else 404)
         if path == "/api/hotspot":
-            ssid, pw = body.get("ssid"), body.get("password", "")
+            ssid = body.get("ssid")
+            pw = body.get("password", "")
+            if pw == "":
+                pw = mgr.cfg["hotspot_password"]
             if not valid_ssid(ssid) or not valid_psk(pw) or not pw:
                 return self._json({"error": "Hotspot name 1–32 bytes, password 8–63 characters."}, 400)
             mgr.set_hotspot(ssid, pw)
@@ -739,12 +769,15 @@ def main():
     mgr = Manager(nm, cfg, a.config, a.status_file, FakeWebService() if a.fake else WebService())
     page = (Path(__file__).resolve().parent / "setup.html").read_bytes()
     web = Web((a.bind, a.port), mgr, page, a.fake)
+    signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=web.shutdown, daemon=True).start())
     threading.Thread(target=mgr.run, daemon=True, name="manager").start()
     log.info("setup page on http://%s:%d/  (hotspot %s)", a.bind, a.port, cfg["hotspot_ssid"])
     try:
         web.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        web.server_close()
 
 
 if __name__ == "__main__":

@@ -125,52 +125,56 @@ class V4L2Source(Source):
         except OSError as e:
             raise SourceError(f"Cannot open {found.path}: {e.strerror}. Is your user in the 'video' group?")
         self.device = found
-        fmts = self.dev.formats()
-        pool = m.pool
         try:
-            if pool == C.POOL_2:
-                self.dev.set_format(*C.POOL2_SIZE, v4l2.YUYV)
-            elif pool == C.POOL_4:
-                self.dev.set_format(*C.POOL4_SIZE, v4l2.YUYV)
-            elif pool == C.POOL_6:
-                self.dev.set_format(pixfmt=v4l2.H264)
-                self.want_size = C.POOL6_RAW_BYTES
-            else:
-                yuyv = [s for f, s in fmts if f == v4l2.YUYV]
-                if yuyv and yuyv[0]:
-                    w, h = max(yuyv[0], key=lambda s: s[0] * s[1])
-                    self.dev.set_format(w, h, v4l2.YUYV)
-                else:
-                    self.dev.set_format(pixfmt=v4l2.YUYV)
-        except OSError as e:
-            raise SourceError(f"Could not set the video format: {e}")
-        self.dev.set_fps(m.fps)
-        w, h = self.dev.width, self.dev.height
-        if pool == C.POOL_6:
-            w, h = C.POOL6_SIZE
-        if pool == C.POOL_2 and (w, h) != C.POOL2_SIZE:
-            raise SourceError(f"The camera delivers {w}x{h}; expected 256x384 for this model.")
-        self._geometry(w, h, pool)
-        log(f"Video format {v4l2.fourcc_str(self.dev.pixfmt)} {self.dev.width}x{self.dev.height}, "
-            f"image {w}x{self.cam.image_height}, pool {pool}")
-        if pool == C.POOL_1:
-            self.dev.set_zoom(C.POOL1_RAW_MODE)
-        elif pool == C.POOL_3:
-            self.dev.set_zoom(C.POOL3_RAW_MODE)
-        # default range = low, then calibrate (RMH_IRThermalCamera_OpenIRCameraDevice)
-        if pool in (C.POOL_1, C.POOL_3):
-            self.dev.set_zoom(C.POOL13_LOW_RANGE)
-            self.dev.set_zoom(C.POOL13_NUC)
-        if pool == C.POOL_2 and (found.vid, found.pid) == (0x0BDA, 0x5830):
+            fmts = self.dev.formats()
+            pool = m.pool
             try:
-                from .p2pro import P2ProControl
-                self.p2 = P2ProControl()
-                self.can_switch_range = True
-                log("P2 Pro vendor control channel available (range switching enabled).")
-            except Exception as e:  # noqa: BLE001 - optional feature
-                log(f"P2 Pro range switching unavailable ({e}). See README for the udev rule.", "warning")
-        self.dev.start()
-        self._initial_events(log)
+                if pool == C.POOL_2:
+                    self.dev.set_format(*C.POOL2_SIZE, v4l2.YUYV)
+                elif pool == C.POOL_4:
+                    self.dev.set_format(*C.POOL4_SIZE, v4l2.YUYV)
+                elif pool == C.POOL_6:
+                    self.dev.set_format(pixfmt=v4l2.H264)
+                    self.want_size = C.POOL6_RAW_BYTES
+                else:
+                    yuyv = [s for f, s in fmts if f == v4l2.YUYV]
+                    if yuyv and yuyv[0]:
+                        w, h = max(yuyv[0], key=lambda s: s[0] * s[1])
+                        self.dev.set_format(w, h, v4l2.YUYV)
+                    else:
+                        self.dev.set_format(pixfmt=v4l2.YUYV)
+            except OSError as e:
+                raise SourceError(f"Could not set the video format: {e}")
+            self.dev.set_fps(m.fps)
+            w, h = self.dev.width, self.dev.height
+            if pool == C.POOL_6:
+                w, h = C.POOL6_SIZE
+            if pool == C.POOL_2 and (w, h) != C.POOL2_SIZE:
+                raise SourceError(f"The camera delivers {w}x{h}; expected 256x384 for this model.")
+            self._geometry(w, h, pool)
+            log(f"Video format {v4l2.fourcc_str(self.dev.pixfmt)} {self.dev.width}x{self.dev.height}, "
+                f"image {w}x{self.cam.image_height}, pool {pool}")
+            if pool == C.POOL_1:
+                self.dev.set_zoom(C.POOL1_RAW_MODE)
+            elif pool == C.POOL_3:
+                self.dev.set_zoom(C.POOL3_RAW_MODE)
+            # default range = low, then calibrate (RMH_IRThermalCamera_OpenIRCameraDevice)
+            if pool in (C.POOL_1, C.POOL_3):
+                self.dev.set_zoom(C.POOL13_LOW_RANGE)
+                self.dev.set_zoom(C.POOL13_NUC)
+            if pool == C.POOL_2 and (found.vid, found.pid) == (0x0BDA, 0x5830):
+                try:
+                    from .p2pro import P2ProControl
+                    self.p2 = P2ProControl()
+                    self.can_switch_range = True
+                    log("P2 Pro vendor control channel available (range switching enabled).")
+                except Exception as e:  # noqa: BLE001 - optional feature
+                    log(f"P2 Pro range switching unavailable ({e}). See README for the udev rule.", "warning")
+            self.dev.start()
+            self._initial_events(log)
+        except Exception:
+            self.close()
+            raise
 
     def _initial_events(self, log):
         cam = self.cam
@@ -315,11 +319,17 @@ class P3Source(Source):
             self.p3.open()
         except OSError as e:
             raise SourceError(f"Could not open the Thermal Master P3: {e}. See README for the udev rule.")
-        self._geometry(C.POOL4_SIZE[0], C.POOL4_SIZE[1], C.POOL_5)
-        thermal.read_camera_config(self.cam, None)
-        thermal.generate_lut(self.cam)
-        log("Starting the P3 video stream (a cold camera can take ~10 s)...")
-        self.p3.start()
+        try:
+            self._geometry(C.POOL4_SIZE[0], C.POOL4_SIZE[1], C.POOL_5)
+            corr = self.cam.temp_correction
+            thermal.read_camera_config(self.cam, None)
+            self.cam.temp_correction = corr
+            thermal.generate_lut(self.cam)
+            log("Starting the P3 video stream (a cold camera can take ~10 s)...")
+            self.p3.start()
+        except Exception:
+            self.p3.close()
+            raise
 
     def read(self):
         return self.p3.read()
@@ -350,9 +360,15 @@ class DemoSource(Source):
     can_switch_range = True
     name = C.DEMO_CAMERA
 
+    def __init__(self):
+        super().__init__()
+        self._fps_t = []
+
     def open(self, log):
         self._geometry(*C.POOL2_SIZE, C.POOL_2)
+        corr = self.cam.temp_correction
         thermal.read_camera_config(self.cam, None)
+        self.cam.temp_correction = corr
         thermal.generate_lut(self.cam)
         self.t0 = time.monotonic()
         self.last = 0.0
@@ -677,6 +693,7 @@ class RecordingSource(SnapshotSource):
     def __init__(self, path):
         super().__init__(path)
         self.name = "Recording Analysis"
+        self.avi = None
         self.position = 0
         self.playing = False
         self.speed = 1.0
@@ -688,22 +705,27 @@ class RecordingSource(SnapshotSource):
             self.avi = rawfiles.AviReader(self.path)
         except (OSError, ValueError) as e:
             raise SourceError(f"Cannot open {self.path}: {e}")
-        w, h = self.avi.w, self.avi.h
-        rgb = self.avi.read(0)
-        meta = rawfiles.read_id_row(rgb, w, h)
-        if meta is None:
-            raise SourceError("This video is not an IRCAM RAW recording (look for RAWRecording_...).")
-        self.meta = meta
-        self.nominal_fps = self.avi.fps or 25.0
-        self._load(rgb, w, h, meta)
+        try:
+            w, h = self.avi.w, self.avi.h
+            rgb = self.avi.read(0)
+            meta = rawfiles.read_id_row(rgb, w, h)
+            if meta is None:
+                raise SourceError("This video is not an IRCAM RAW recording (look for RAWRecording_...).")
+            self.meta = meta
+            self.nominal_fps = self.avi.fps or 25.0
+            self._load(rgb, w, h, meta)
+        except Exception:
+            self.close()
+            raise
         log(f"RAW recording loaded: {len(self.avi)} frames, {self.nominal_fps:.1f} fps.", "success")
 
     @property
     def frames(self):
-        return len(self.avi)
+        return len(self.avi) if self.avi is not None else 0
 
     def seek(self, i):
-        self.position = max(0, min(int(i), self.frames - 1))
+        if self.frames:
+            self.position = max(0, min(int(i), self.frames - 1))
 
     def read(self):
         now = time.monotonic()
@@ -726,7 +748,9 @@ class RecordingSource(SnapshotSource):
         return self.nominal_fps * self.speed if self.playing else 0.0
 
     def close(self):
-        self.avi.close()
+        if self.avi is not None:
+            self.avi.close()
+            self.avi = None
 
 
 def make_source(name, settings, path=None):

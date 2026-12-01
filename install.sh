@@ -20,7 +20,8 @@ DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
 LIBDIR="$DATA/ircam-linux"
 BINDIR="$HOME/.local/bin"
 BIN="$BINDIR/ircam-linux"
-UDEV_RULE=/etc/udev/rules.d/99-ircam-linux.rules
+UDEV_RULE=/etc/udev/rules.d/70-ircam-linux.rules
+OLD_UDEV_RULE=/etc/udev/rules.d/99-ircam-linux.rules
 DESKTOP="$DATA/applications/$APP_ID.desktop"
 ICON="$DATA/icons/hicolor/scalable/apps/$APP_ID.svg"
 
@@ -71,8 +72,8 @@ bold "Installing IRCAM Thermal Viewer for Linux"
 python_ok() {
   python3 - <<'PY' 2>/dev/null
 import gi
-gi.require_version("Gtk", "4.0"); gi.require_version("Adw", "1")
-from gi.repository import Adw, Gtk
+gi.require_version("Gtk", "4.0"); gi.require_version("Adw", "1"); gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Adw, GdkPixbuf, Gtk
 import cairo, numpy
 assert (Gtk.get_major_version(), Gtk.get_minor_version()) >= (4, 12)
 assert (Adw.get_major_version(), Adw.get_minor_version()) >= (1, 6)
@@ -83,7 +84,7 @@ install_packages() {
   local pm="" pkgs="" cmd=""
   if command -v pacman >/dev/null; then
     pm=pacman; pkgs="python python-gobject python-cairo python-numpy gtk4 libadwaita ffmpeg libusb"
-    cmd="sudo pacman -S --needed $pkgs"
+    cmd="sudo pacman -S --needed --noconfirm $pkgs"
   elif command -v apt-get >/dev/null; then
     pm=apt; pkgs="python3 python3-gi python3-gi-cairo python3-numpy gir1.2-gtk-4.0 gir1.2-adw-1 ffmpeg libusb-1.0-0"
     cmd="sudo apt-get install -y $pkgs"
@@ -99,8 +100,13 @@ install_packages() {
   info "Missing packages can be installed with:"
   info "  $cmd"
   if ask "Run it now?"; then
-    [[ $pm == apt ]] && sudo apt-get update
-    $cmd
+    if [[ ! -t 0 ]] && { : < /dev/tty; } 2>/dev/null; then
+      [[ $pm == apt ]] && sudo apt-get update < /dev/tty
+      $cmd < /dev/tty
+    else
+      [[ $pm == apt ]] && sudo apt-get update
+      $cmd
+    fi
   else
     die "Dependencies missing. Install them and re-run this script."
   fi
@@ -173,14 +179,15 @@ PYTHONPATH="$LIBDIR" python3 -c "import ircam.engine, ircam.sources" 2>/dev/null
   || warn "Installed, but the app failed to import — run '$BIN' in a terminal to see why."
 
 # ---------------------------------------------------------------- USB permissions (optional)
-if [[ ! -f $UDEV_RULE ]] && [[ -d /etc/udev/rules.d ]]; then
-  info "A udev rule gives the 'video' group raw USB access to the P2 Pro (range switching) and Thermal Master P3."
+if [[ -d /etc/udev/rules.d ]] && { [[ ! -f $UDEV_RULE ]] || ! cmp -s "$SRC/data/70-ircam-linux.rules" "$UDEV_RULE"; }; then
+  info "A udev rule gives the 'video' group (and logged-in users via uaccess) raw USB access to the P2 Pro (range switching) and Thermal Master P3."
   if ask "Install $UDEV_RULE with sudo?"; then
-    sudo install -m 644 "$SRC/data/99-ircam-linux.rules" "$UDEV_RULE"
+    sudo install -m 644 "$SRC/data/70-ircam-linux.rules" "$UDEV_RULE"
+    [[ -f $OLD_UDEV_RULE ]] && sudo rm -f "$OLD_UDEV_RULE"
     sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=usb || true
     info "✓ udev rule installed (re-plug the camera)"
   else
-    info "Skipped. Later: sudo install -m 644 data/99-ircam-linux.rules $UDEV_RULE"
+    info "Skipped. Later: sudo install -m 644 data/70-ircam-linux.rules $UDEV_RULE"
   fi
 fi
 

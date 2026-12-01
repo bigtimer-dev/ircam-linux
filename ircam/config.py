@@ -151,8 +151,8 @@ class Settings(dict):
         try:
             data = json.loads(s.path.read_text())
             for k, v in data.items():
-                if k in DEFAULTS and type(v) is type(DEFAULTS[k]) or (
-                        k in DEFAULTS and isinstance(DEFAULTS[k], float) and isinstance(v, int)):
+                if k in DEFAULTS and (type(v) is type(DEFAULTS[k]) or (
+                        isinstance(DEFAULTS[k], float) and isinstance(v, int) and not isinstance(v, bool))):
                     if isinstance(v, dict):
                         merged = copy.deepcopy(DEFAULTS[k])
                         merged.update(v)
@@ -170,6 +170,8 @@ class Settings(dict):
 
     def save(self):
         try:
-            self.path.write_text(json.dumps(self, indent=1))
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self, indent=1))
+            os.replace(tmp, self.path)
         except OSError:
             pass

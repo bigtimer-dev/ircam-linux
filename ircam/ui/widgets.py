@@ -73,10 +73,13 @@ class ColorBar(Gtk.DrawingArea):
             self.app.settings["colorbar_manual_min"] = round(eng.latest.tmin, 1)
         eng.bar_mode = mode
         self.app.settings["colorbar_manual"] = mode != "auto"
+        self.app.sync_bar_mode_buttons()
+        self.queue_draw()
 
     def sync_mode(self):
         self.actions.lookup_action("mode").set_state(
             GLib.Variant.new_string("manual" if self.app.engine.bar_mode != "auto" else "auto"))
+        self.app.sync_bar_mode_buttons()
 
     def reset_tags(self):
         self.app.engine.tag_hi, self.app.engine.tag_lo = 1.0, 0.0
@@ -260,13 +263,13 @@ class Histogram(Gtk.DrawingArea):
         self.add_controller(click)
         s = app.settings
         g = Gio.SimpleActionGroup()
-        add_action(g, "source", lambda v: s.__setitem__("histogram_source", v.get_string()),
+        add_action(g, "source", lambda v: (s.__setitem__("histogram_source", v.get_string()), self.queue_draw()),
                    GLib.Variant.new_string(s["histogram_source"]), "s")
-        add_action(g, "bins", lambda v: s.__setitem__("histogram_bins", int(v.get_string())),
+        add_action(g, "bins", lambda v: (s.__setitem__("histogram_bins", int(v.get_string())), self.queue_draw()),
                    GLib.Variant.new_string(str(s["histogram_bins"])), "s")
-        add_action(g, "dual", lambda v: s.__setitem__("histogram_dual_palette", v.get_boolean()),
+        add_action(g, "dual", lambda v: (s.__setitem__("histogram_dual_palette", v.get_boolean()), self.queue_draw()),
                    GLib.Variant.new_boolean(s["histogram_dual_palette"]))
-        add_action(g, "ranged", lambda v: s.__setitem__("histogram_ranged_palette", v.get_boolean()),
+        add_action(g, "ranged", lambda v: (s.__setitem__("histogram_ranged_palette", v.get_boolean()), self.queue_draw()),
                    GLib.Variant.new_boolean(s["histogram_ranged_palette"]))
         self.insert_action_group("hg", g)
 
@@ -340,15 +343,15 @@ class Plot2D(Gtk.DrawingArea):
         self.add_controller(click)
         s = app.settings
         g = Gio.SimpleActionGroup()
-        add_action(g, "tx", lambda v: s.__setitem__("plot_ticks_x", int(v.get_string())),
+        add_action(g, "tx", lambda v: (s.__setitem__("plot_ticks_x", int(v.get_string())), self.queue_draw()),
                    GLib.Variant.new_string(str(s["plot_ticks_x"])), "s")
-        add_action(g, "ty", lambda v: s.__setitem__("plot_ticks_y", int(v.get_string())),
+        add_action(g, "ty", lambda v: (s.__setitem__("plot_ticks_y", int(v.get_string())), self.queue_draw()),
                    GLib.Variant.new_string(str(s["plot_ticks_y"])), "s")
-        add_action(g, "border", lambda v: s.__setitem__("plot_border", v.get_boolean()),
+        add_action(g, "border", lambda v: (s.__setitem__("plot_border", v.get_boolean()), self.queue_draw()),
                    GLib.Variant.new_boolean(s["plot_border"]))
-        add_action(g, "grid", lambda v: s.__setitem__("plot_grid", v.get_boolean()),
+        add_action(g, "grid", lambda v: (s.__setitem__("plot_grid", v.get_boolean()), self.queue_draw()),
                    GLib.Variant.new_boolean(s["plot_grid"]))
-        add_action(g, "window", lambda v: s.__setitem__("plot_seconds", int(v.get_string())),
+        add_action(g, "window", lambda v: (s.__setitem__("plot_seconds", int(v.get_string())), self.queue_draw()),
                    GLib.Variant.new_string(str(s["plot_seconds"])), "s")
         add_action(g, "clear", self.clear)
         add_action(g, "logstart", lambda: app.engine.start_logging())
@@ -356,10 +359,7 @@ class Plot2D(Gtk.DrawingArea):
         self.insert_action_group("pl", g)
 
     def clear(self):
-        import time
-        eng = self.app.engine
-        eng.plot = []
-        eng.plot_t0 = time.monotonic()
+        self.app.engine.clear_plot()
         self.queue_draw()
 
     def _click(self, g, n, x, y):
@@ -394,7 +394,8 @@ class Plot2D(Gtk.DrawingArea):
         cr.paint()
         eng = self.app.engine
         s = self.app.settings
-        data = list(eng.plot)
+        with eng.lock:
+            data = list(eng.plot)
         unit = eng.unit()[2]
         L, R, T, B = 56, 12, 26, 24
         pw, ph = w - L - R, h - T - B
@@ -404,7 +405,9 @@ class Plot2D(Gtk.DrawingArea):
         if data:
             t1 = data[-1][0]
             t0 = max(0.0, t1 - s["plot_seconds"])
-            vals = [v for _, row in data for v in row if v is not None and not math.isnan(v)]
+            enabled_k = [k for k, ps in enumerate(sets) if ps["enabled"]]
+            vals = [row[k] for t, row in data if t >= t0
+                    for k in enabled_k if k < len(row) and row[k] is not None and not math.isnan(row[k])]
         else:
             t0, t1, vals = 0.0, float(s["plot_seconds"]), []
         t1 = max(t1, t0 + 1)
@@ -494,12 +497,11 @@ class Plot2D(Gtk.DrawingArea):
             cr.move_to(cx, T)
             cr.line_to(cx, T + ph)
             cr.stroke()
-            lines = [f"t = {row[0]:.2f} s"]
+            lines = [(f"t = {row[0]:.2f} s", "#ffffff")]
             for k, ps in enumerate(sets):
                 if ps["enabled"] and k < len(row[1]) and row[1][k] is not None:
-                    lines.append(f"{ps['source']}: {fmt_t(row[1][k], unit, 2)}")
+                    lines.append((f"{ps['source']}: {fmt_t(row[1][k], unit, 2)}", ps["color"]))
             yy = T + 4
-            for i, ln in enumerate(lines):
-                col = "#ffffff" if i == 0 else [p["color"] for p in sets if p["enabled"]][i - 1]
+            for ln, col in lines:
                 _, lh = label(cr, cx + 6, yy, ln, col, size=11, bounds=(w, h))
                 yy += lh

@@ -21,12 +21,14 @@ import http.server
 import json
 import logging
 import os
+import signal
 import socket
 import struct
 import sys
 import threading
 import time
 from pathlib import Path
+from urllib.parse import urlparse
 
 here = Path(__file__).resolve().parent
 for p in (here, here.parent):          # installed (/opt/ircam-bridge) or repo checkout
@@ -140,7 +142,7 @@ class Hub:
                 return
             try:
                 self._session()
-            except (OSError, ConnectionError, ValueError) as e:
+            except (OSError, ConnectionError, ValueError, struct.error) as e:
                 log.info("bridge tap: %s", e)
             self.sock = None
             self._set_status({"bridge": False})
@@ -149,20 +151,20 @@ class Hub:
 
     def _session(self):
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(5.0)
-        s.connect(self.tap_path)
-        self.sock = s
-        log.info("connected to the bridge tap")
-        self.command({"cmd": "viewers", "n": len(self.clients)})
-
-        def poll_status():                    # also keeps the tap busy while no frames come
-            while self.sock is s and self.alive:
-                if not self.command({"cmd": "status", "id": "st"}):
-                    return
-                time.sleep(2)
-
-        threading.Thread(target=poll_status, daemon=True).start()
         try:
+            s.settimeout(5.0)
+            s.connect(self.tap_path)
+            self.sock = s
+            log.info("connected to the bridge tap")
+            self.command({"cmd": "viewers", "n": len(self.clients)})
+
+            def poll_status():                    # also keeps the tap busy while no frames come
+                while self.sock is s and self.alive:
+                    if not self.command({"cmd": "status", "id": "st"}):
+                        return
+                    time.sleep(2)
+
+            threading.Thread(target=poll_status, daemon=True).start()
             while self.alive and self.clients:
                 n, kind = TAP_LEN.unpack(recv_exact(s, TAP_LEN.size))
                 if not 1 <= n <= 1 << 20:
@@ -172,6 +174,8 @@ class Hub:
                     self._frame(body)
                 elif kind == b"J":
                     msg = json.loads(body)
+                    if not isinstance(msg, dict):
+                        continue
                     if msg.get("id") == "st":
                         msg.pop("id", None)
                         self._set_status({**msg, "bridge_version": msg.get("bridge"), "bridge": True,
@@ -185,8 +189,12 @@ class Hub:
 
     def _frame(self, body):
         """Check the band list's framing (the browser trusts it) and pass it on unchanged."""
+        if len(body) < U16.size:
+            raise ValueError("bad tap band list")
         n, off = U16.unpack_from(body)[0], U16.size
         for _ in range(n):
+            if off + U16.size > len(body):
+                raise ValueError("bad tap band list")
             ln = U16.unpack_from(body, off)[0]
             if ln < P.HEADER.size or off + U16.size + ln > len(body):
                 raise ValueError("bad tap band list")
@@ -241,6 +249,7 @@ class WebSocket:
     def recv(self):
         """Next text/binary message, or None when the browser closed the socket."""
         parts = []
+        total = 0
         while True:
             b0, b1 = recv_exact(self.sock, 2)
             op, fin, n = b0 & 0x0F, b0 & 0x80, b1 & 0x7F
@@ -248,7 +257,7 @@ class WebSocket:
                 n = struct.unpack(">H", recv_exact(self.sock, 2))[0]
             elif n == 127:
                 n = struct.unpack(">Q", recv_exact(self.sock, 8))[0]
-            if n > 65536:
+            if n > 65536 or total + n > 65536:
                 raise ValueError("message too large")
             mask = recv_exact(self.sock, 4) if b1 & 0x80 else b"\0\0\0\0"
             data = bytes(x ^ mask[i & 3] for i, x in enumerate(recv_exact(self.sock, n)))
@@ -264,6 +273,7 @@ class WebSocket:
             if op == 10:
                 continue
             parts.append(data)
+            total += len(data)
             if fin:
                 return b"".join(parts)
 
@@ -288,6 +298,7 @@ class Server(http.server.ThreadingHTTPServer):
 class Handler(http.server.BaseHTTPRequestHandler):
     server_version = "ircam-web/" + __version__
     protocol_version = "HTTP/1.1"       # browsers reject a WebSocket upgrade answered as 1.0
+    timeout = 10                        # reap idle HTTP/1.1 keep-alive connections
 
     def log_message(self, fmt, *args):
         log.debug("%s %s", self.client_address[0], fmt % args)
@@ -325,6 +336,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         key = (self.headers.get("Sec-WebSocket-Key") or "").strip()
         if not key or "websocket" not in (self.headers.get("Upgrade") or "").lower():
             return self._send(400, "text/plain", b"websocket expected")
+        origin = (self.headers.get("Origin") or "").strip()
+        host = (self.headers.get("Host") or "").strip()
+        if origin and host and urlparse(origin).netloc.lower() != host.lower():
+            return self._send(403, "text/plain", b"forbidden origin")
         hub = self.server.hub
         if len(hub.clients) >= MAX_CLIENTS:
             return self._send(503, "text/plain", b"too many viewers")
@@ -339,6 +354,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         sock = self.connection
         sock.settimeout(None)
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            for opt, val in (("TCP_KEEPIDLE", 10), ("TCP_KEEPINTVL", 5), ("TCP_KEEPCNT", 3),
+                             ("TCP_USER_TIMEOUT", 15000)):
+                if hasattr(socket, opt):
+                    sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, opt), val)
+        except OSError:
+            pass
         ws = WebSocket(sock)
         client = Client(ws)
         peer = self.client_address[0]
@@ -402,6 +425,7 @@ def main():
                         else "%(asctime)s %(levelname)s %(message)s")
     hub = Hub(a.tap)
     srv = Server((a.bind, a.port), hub, a.web_dir)
+    signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=srv.shutdown, daemon=True).start())
     log.info("browser viewer on http://%s:%d/", a.bind, a.port)
     try:
         srv.serve_forever()
@@ -409,6 +433,7 @@ def main():
         pass
     finally:
         hub.stop()
+        srv.server_close()
 
 
 if __name__ == "__main__":

@@ -1,0 +1,6 @@
+# IRCAM Thermal Viewer for Linux - raw USB access for camera features that bypass V4L2.
+# Numbered 70 so TAG+="uaccess" runs before 73-seat-late.rules.
+# InfiRay / Thermal Master P2 Pro, TC001: vendor control channel (temperature range switching)
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0bda", ATTR{idProduct}=="5830", MODE="0660", GROUP="video", TAG+="uaccess"
+# Thermal Master P3: the whole camera is driven over libusb
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="3474", ATTR{idProduct}=="45a2", MODE="0660", GROUP="video", TAG+="uaccess"

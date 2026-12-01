@@ -186,6 +186,8 @@ class AviWriter:
         # total frames in avih and strh length
         f.seek(12 + 8 + 4 + 8 + 16)
         f.write(struct.pack("<I", self.count))
+        f.seek(12 + 8 + 4 + 8 + 56 + 12 + 8 + 32)
+        f.write(struct.pack("<I", self.count))
         f.close()
 
 
@@ -194,17 +196,21 @@ class AviReader:
 
     def __init__(self, path):
         self.f = open(path, "rb")
-        data = self.f.read(12)
-        if data[:4] != b"RIFF" or data[8:12] != b"AVI ":
-            raise ValueError("not an AVI file")
-        self.frames = []
-        self.w = self.h = 0
-        self.bpp = 24
-        self.fps = 25.0
-        self._parse(12, None)
-        if not self.frames or not self.w:
-            raise ValueError("no uncompressed video frames found")
-        self.stride = ((self.w * self.bpp // 8) + 3) & ~3
+        try:
+            data = self.f.read(12)
+            if data[:4] != b"RIFF" or data[8:12] != b"AVI ":
+                raise ValueError("not an AVI file")
+            self.frames = []
+            self.w = self.h = 0
+            self.bpp = 24
+            self.fps = 25.0
+            self._parse(12, None)
+            if not self.frames or not self.w:
+                raise ValueError("no uncompressed video frames found")
+            self.stride = ((self.w * self.bpp // 8) + 3) & ~3
+        except Exception:
+            self.f.close()
+            raise
 
     def _parse(self, pos, end):
         f = self.f
@@ -219,13 +225,13 @@ class AviReader:
                     self._parse(pos + 12, pos + 8 + size)
             elif cid == b"strh":
                 d = f.read(size)
-                if d[:4] == b"vids":
+                if d[:4] == b"vids" and len(d) >= 28:
                     scale, rate = struct.unpack("<II", d[20:28])
                     if scale:
                         self.fps = rate / scale
             elif cid == b"strf":
                 d = f.read(size)
-                if len(d) >= 16 and not self.w:
+                if len(d) >= 20 and not self.w:
                     _, w, h, _, bpp, comp = struct.unpack("<IiiHHI", d[:20])
                     if comp not in (0,):
                         raise ValueError("compressed AVI video is not a RAW recording")
@@ -289,8 +295,14 @@ class VideoWriter:
         if self.proc:
             try:
                 self.proc.stdin.close()
-            except (BrokenPipeError, ValueError):
+            except (BrokenPipeError, ValueError, OSError):
                 pass
-            self.proc.wait(timeout=30)
+            try:
+                self.proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=5)
+            self.proc = None
         elif self.avi:
             self.avi.close()
+            self.avi = None

@@ -40,6 +40,7 @@ if [ "$UNINSTALL" = 1 ]; then
         /etc/systemd/system/ircam-web.service \
         /etc/NetworkManager/dnsmasq-shared.d/captive.conf \
         /etc/NetworkManager/conf.d/90-ircam-wifi-powersave.conf \
+        /etc/udev/rules.d/70-ircam-linux.rules \
         /etc/udev/rules.d/99-ircam-linux.rules
   rm -rf "$DEST"
   sed -i "/^$MARK/,/^# --- end ircam-bridge ---/d" "$BOOT_CONFIG"
@@ -75,7 +76,8 @@ mv "$DEST.new" "$DEST"
 chown -R root:root "$DEST"
 
 say "USB access rule for the P2 Pro vendor channel"
-install -m 644 "$SRC/data/99-ircam-linux.rules" /etc/udev/rules.d/99-ircam-linux.rules
+install -m 644 "$SRC/data/70-ircam-linux.rules" /etc/udev/rules.d/70-ircam-linux.rules
+rm -f /etc/udev/rules.d/99-ircam-linux.rules
 udevadm control --reload-rules && udevadm trigger --subsystem-match=usb || true
 
 say "NetworkManager: WiFi power save off, captive portal for the hotspot"

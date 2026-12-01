@@ -166,11 +166,15 @@ class SurfaceWindow(Adw.Window):
         tv.add_top_bar(hb)
         tv.set_content(self.view)
         self.set_content(tv)
+        self._last_frame = None
         self.timer = GLib.timeout_add(100, self._tick)
         self.connect("close-request", self._close)
 
     def _tick(self):
-        self.view.queue_draw()
+        r = self.app.engine.latest
+        if r is not self._last_frame:
+            self._last_frame = r
+            self.view.queue_draw()
         return True
 
     def _close(self, *a):
@@ -179,13 +183,21 @@ class SurfaceWindow(Adw.Window):
         return False
 
     def snapshot(self):
+        r = self.app.engine.latest
+        if r is None:
+            self.app.log("No frame available for a 3D plot snapshot.", "warning")
+            return
         w, h = max(1, self.view.get_width()), max(1, self.view.get_height())
         surf = cairo.ImageSurface(cairo.FORMAT_RGB24, w, h)
-        self.view.render(cairo.Context(surf), w, h, self.app.engine.latest)
+        self.view.render(cairo.Context(surf), w, h, r)
         from ..engine import timestamp
         path = Path(self.app.settings["snapshot_dir"]) / f"3DPlotSnapshot_{timestamp()}.png"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        surf.write_to_png(str(path))
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            surf.write_to_png(str(path))
+        except (OSError, cairo.Error) as e:
+            self.app.log(f"Cannot save the 3D plot snapshot: {e}", "error")
+            return
         self.app.log(f"3D plot snapshot saved: {path}", "success")
 
 
@@ -237,7 +249,8 @@ class StatisticsWindow(Adw.Window):
         src = eng.source
         set_ = lambda k, v: self.rows[k].set_label(str(v))
         if r is None or src is None:
-            set_("Camera", "not connected")
+            for k in self.rows:
+                set_(k, "not connected" if k == "Camera" else "—")
             return True
         c = src.cam
         u = r.unit
@@ -251,8 +264,8 @@ class StatisticsWindow(Adw.Window):
         set_("Minimum temp", fmt_t(r.tmin, u, 2))
         set_("Average temp", fmt_t(r.tavg, u, 2))
         set_("Center temp", fmt_t(r.tcenter, u, 2))
-        set_("Peak maximum", fmt_t(eng.peak_max, u, 2))
-        set_("Peak minimum", fmt_t(eng.peak_min, u, 2))
+        set_("Peak maximum", fmt_t(eng.peak_max, u, 2) if eng.peak_max > -1e8 else "—")
+        set_("Peak minimum", fmt_t(eng.peak_min, u, 2) if eng.peak_min < 1e8 else "—")
         set_("Temp span", fmt_t(r.tmax - r.tmin, u.replace("°", "Δ°") if u != "K" else "K", 2))
         set_("Color bar range", f"{r.bar_lo:.1f} … {r.bar_hi:.1f}{u}  ({eng.bar_mode})")
         usage = (min(r.tmax, r.bar_hi) - max(r.tmin, r.bar_lo)) / max(r.bar_hi - r.bar_lo, 1e-9) * 100
@@ -379,7 +392,10 @@ class PaletteCreator(Adw.Window):
         self._sync_color()
 
     def _load_base(self, *a):
-        name = self.base.get_selected_item().get_string()
+        item = self.base.get_selected_item()
+        if item is None:
+            return
+        name = item.get_string()
         self.stops = palettes.builtin_stops(name, int(self.nstops.get_value()))
         self.sel = 0
         self._sync_color()
@@ -406,7 +422,6 @@ class PaletteCreator(Adw.Window):
     def _click(self, g, n, x, y):
         best = min(range(len(self.stops)), key=lambda i: abs(self._x(self.stops[i][0]) - x))
         self.sel = best
-        self._drag_start = self.stops[best][0]
         self._sync_color()
         self.area.queue_draw()
 
@@ -428,6 +443,7 @@ class PaletteCreator(Adw.Window):
         st.append((pos, col))
         self.stops = sorted(st, key=lambda s: s[0])
         self.sel = self.stops.index((pos, col))
+        self._sync_color()
         self.area.queue_draw()
 
     def _remove(self, b):
@@ -463,12 +479,25 @@ class PaletteCreator(Adw.Window):
             cr.set_line_width(2.5 if i == self.sel else 1)
             cr.stroke()
 
+    def _refresh_base(self):
+        cur = self.base.get_selected_item()
+        cur_name = cur.get_string() if cur else None
+        names = palettes.names()
+        self.base.set_model(Gtk.StringList.new(names))
+        if cur_name in names:
+            self.base.set_selected(names.index(cur_name))
+
     def _save(self, b):
         name = self.name.get_text().strip()
         if not name:
             self.app.log("Enter a palette name first.", "warning")
             return
+        builtin_names, _ = palettes._builtin()
+        if name in builtin_names:
+            self.app.log(f"'{name}' is a built-in palette; choose a different name.", "warning")
+            return
         palettes.save_custom(name, [(float(p), list(c)) for p, c in sorted(self.stops, key=lambda s: s[0])])
+        self._refresh_base()
         self.app.reload_palettes(select=name)
         self.app.log(f"Custom palette '{name}' saved.", "success")
 
@@ -476,6 +505,7 @@ class PaletteCreator(Adw.Window):
         name = self.name.get_text().strip()
         if name in palettes.custom_palettes():
             palettes.delete_custom(name)
+            self._refresh_base()
             self.app.reload_palettes()
             self.app.log(f"Custom palette '{name}' deleted.", "success")
         else:

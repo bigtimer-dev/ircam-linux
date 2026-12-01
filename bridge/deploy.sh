@@ -12,8 +12,12 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 echo "==> Copying the bridge to $TARGET:ircam-bridge-src"
 tar -C "$ROOT" -cz --exclude=__pycache__ --exclude=ircam/ui --exclude=ircam/data \
-    bridge ircam data/99-ircam-linux.rules \
+    bridge ircam data/70-ircam-linux.rules \
   | ssh "$TARGET" 'rm -rf ircam-bridge-src && mkdir -p ircam-bridge-src && tar -xz -C ircam-bridge-src'
 
 echo "==> Installing (sudo on the Pi)"
-ssh -t "$TARGET" "sudo bash ircam-bridge-src/bridge/install-pi.sh $*"
+ARGS=""
+for a in "$@"; do
+  ARGS+=" $(printf '%q' "$a")"
+done
+ssh -t "$TARGET" "sudo bash ircam-bridge-src/bridge/install-pi.sh$ARGS"

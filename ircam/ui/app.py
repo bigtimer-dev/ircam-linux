@@ -3,6 +3,7 @@ import os
 import shlex
 import signal
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -98,6 +99,10 @@ class IrcamApp(Adw.Application):
         self._frame_pending = False
         if not self.win:
             return False
+        if self.settings["dual_palette_box"] and self.engine.dual_rect is None:
+            self.live.ensure_dual_rect()
+        if self.settings["split_view"] and self.engine.zoom_rect is None:
+            self.live.ensure_zoom_rect()
         self.live.queue_draw()
         if self.settings["split_view"]:
             self.zoomview.queue_draw()
@@ -112,6 +117,8 @@ class IrcamApp(Adw.Application):
         return False
 
     def _on_event(self, kind, payload):
+        if not self.win:
+            return False
         if kind == "event":
             self.run_event(payload)
         elif kind == "beep":
@@ -153,7 +160,8 @@ class IrcamApp(Adw.Application):
             if os.path.exists(f):
                 for player in ("pw-play", "paplay"):
                     try:
-                        subprocess.Popen([player, f], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        p = subprocess.Popen([player, f], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        threading.Thread(target=p.wait, daemon=True).start()
                         return
                     except OSError:
                         continue
@@ -172,7 +180,7 @@ class IrcamApp(Adw.Application):
         self.win = self.build_window()
         self._app_actions()
         self.win.present()
-        GLib.timeout_add(250, self._status_tick)
+        self._status_timer = GLib.timeout_add(250, self._status_tick)
         path = getattr(self, "open_path", None)
         if path:
             mode = C.RECORDING_ANALYSIS if path.lower().endswith(".avi") else C.SNAPSHOT_ANALYSIS
@@ -371,7 +379,7 @@ class IrcamApp(Adw.Application):
             dd = Gtk.DropDown.new_from_strings(palettes.names())
             dd.set_enable_search(True)
             self._dd_select(dd, s[key])
-            dd.connect("notify::selected", lambda d, p, k=key: self.set_setting(k, d.get_selected_item().get_string()))
+            dd.connect("notify::selected", lambda d, p, k=key: d.get_selected_item() and self.set_setting(k, d.get_selected_item().get_string()))
             self.pal_dd[key] = dd
             row.append(dd)
             box.append(row)
@@ -413,8 +421,8 @@ class IrcamApp(Adw.Application):
         self.bar_auto = Gtk.ToggleButton(label="Auto", hexpand=True)
         self.bar_manual = Gtk.ToggleButton(label="Manual", group=self.bar_auto, hexpand=True)
         (self.bar_manual if s["colorbar_manual"] else self.bar_auto).set_active(True)
-        self.bar_auto.connect("toggled", lambda b: b.get_active() and self.colorbar.actions.activate_action("mode", GLib.Variant.new_string("auto")))
-        self.bar_manual.connect("toggled", lambda b: b.get_active() and self.colorbar.actions.activate_action("mode", GLib.Variant.new_string("manual")))
+        self.bar_auto._cb = self.bar_auto.connect("toggled", lambda b: b.get_active() and self.colorbar.actions.activate_action("mode", GLib.Variant.new_string("auto")))
+        self.bar_manual._cb = self.bar_manual.connect("toggled", lambda b: b.get_active() and self.colorbar.actions.activate_action("mode", GLib.Variant.new_string("manual")))
         row.append(self.bar_auto)
         row.append(self.bar_manual)
         box.append(row)
@@ -530,17 +538,25 @@ class IrcamApp(Adw.Application):
             self.btn_connect.add_css_class("suggested-action")
             self.btn_connect.remove_css_class("destructive-action")
         self.camera_dd.set_sensitive(not connected)
-        for b in (self.btn_run, self.btn_single, self.btn_snap, self.btn_csv, self.btn_rec, self.btn_log):
+        for b in (self.btn_snap, self.btn_csv, self.btn_rec, self.btn_log):
             b.set_sensitive(connected)
+        self.btn_run.set_sensitive(live)
         self.btn_cal.set_sensitive(bool(live and src.can_calibrate))
         self.btn_range.set_sensitive(bool(live and src.can_switch_range))
         if hasattr(self, "range_box"):
             self.range_box.set_sensitive(bool(live and src.can_switch_range))
             self._sync_range_buttons()
         self.btn_run.set_icon_name("media-playback-pause-symbolic" if self.engine.running else "media-playback-start-symbolic")
-        self.btn_single.set_sensitive(connected and not self.engine.running)
+        self.btn_single.set_sensitive(live and not self.engine.running)
         if hasattr(self, "playback"):
             self.playback.set_reveal_child(isinstance(src, sources.RecordingSource))
+
+    def sync_bar_mode_buttons(self):
+        if not hasattr(self, "bar_auto"):
+            return
+        manual = self.engine.bar_mode != "auto"
+        self._sync_toggle(self.bar_manual, manual)
+        self._sync_toggle(self.bar_auto, not manual)
 
     # ================================================================== app actions & keys
     def _app_actions(self):
@@ -651,7 +667,8 @@ class IrcamApp(Adw.Application):
             c = (s[key] - old[1]) / old[0]
             s[key] = round(c * new[0] + new[1], 1)
         s["temp_unit"] = u
-        self.engine.plot = []
+        self.engine.peak_max, self.engine.peak_min = -1e9, 1e9
+        self.engine.clear_plot()
         if self.unit_btns[u].get_active() is False:
             self.unit_btns[u].set_active(True)
         self.log(f"Temperature unit set to {new[2]}.")
@@ -659,24 +676,31 @@ class IrcamApp(Adw.Application):
     def set_triggers_running(self, v):
         self.settings["triggers_running"] = v
         self.engine.reset_triggers()
+        if hasattr(self, "btn_trig"):
+            self._sync_toggle(self.btn_trig, v)
         self.log("Periodic triggers started." if v else "Periodic triggers stopped.", "success" if v else "warning")
 
     def rotate(self, deg):
         eng = self.engine
-        r = eng.latest
-        self.settings["rotation"] = (self.settings["rotation"] + deg) % 360
-        if r is None:
+        if eng.recording:
+            self.log("Stop video recording before rotating the image.", "warning")
             return
-        w, h = r.width, r.height
+        cam = eng.cam
         cw = deg > 0
-
-        def pt(x, y):
-            return (h - 1 - y, x) if cw else (y, w - 1 - x)
-
-        def rect(b):
-            x, y, bw, bh = b
-            return (h - y - bh, x, bh, bw) if cw else (y, w - x - bw, bh, bw)
         with eng.lock:
+            old_rot = (self.settings["rotation"] // 90) % 4
+            self.settings["rotation"] = (self.settings["rotation"] + deg) % 360
+            if cam is None:
+                return
+            w, h = (cam.image_height, cam.width) if (old_rot % 2) else (cam.width, cam.image_height)
+
+            def pt(x, y):
+                return (h - 1 - y, x) if cw else (y, w - 1 - x)
+
+            def rect(b):
+                x, y, bw, bh = b
+                return (h - y - bh, x, bh, bw) if cw else (y, w - x - bw, bh, bw)
+
             eng.points = [pt(*p) for p in eng.points]
             eng.lines = [pt(l[0], l[1]) + pt(l[2], l[3]) for l in eng.lines]
             eng.rois = [rect(b) for b in eng.rois]
@@ -687,14 +711,20 @@ class IrcamApp(Adw.Application):
 
     def toggle_run(self):
         eng = self.engine
-        if not eng.source:
+        src = eng.source
+        if not src:
+            return
+        if isinstance(src, sources.RecordingSource):
+            src.playing = not src.playing
+            return
+        if not src.live:
             return
         eng.running = not eng.running
         self.log("Live view running." if eng.running else "Live view stopped (press O for a single frame).")
         self._update_buttons()
 
     def single_frame(self):
-        if self.engine.source and not self.engine.running:
+        if self.engine.source and self.engine.source.live and not self.engine.running:
             self.engine.single = True
 
     def choose_color(self, key):
@@ -708,6 +738,7 @@ class IrcamApp(Adw.Application):
             except GLib.Error:
                 return
             self.settings["colors"][key] = "#%02x%02x%02x" % (int(c.red * 255), int(c.green * 255), int(c.blue * 255))
+            self.live.queue_draw()
         dlg.choose_rgba(self.win, rgba, None, done)
 
     def reload_palettes(self, select=None):
@@ -765,7 +796,10 @@ class IrcamApp(Adw.Application):
 
     # ================================================================== connect / files
     def connect_camera(self, path=None):
-        name = self.camera_dd.get_selected_item().get_string()
+        item = self.camera_dd.get_selected_item()
+        if item is None:
+            return
+        name = item.get_string()
         if name in (C.SNAPSHOT_ANALYSIS, C.RECORDING_ANALYSIS) and path is None:
             self._open_file(name)
             return
@@ -790,22 +824,19 @@ class IrcamApp(Adw.Application):
         threading.Thread(target=work, daemon=True).start()
 
     def _connected(self, err, src):
+        if not self.win:
+            return False
         self.btn_connect.set_sensitive(True)
         self._on_event("busy", None)
         if err:
-            self.engine.source = None
-            try:
-                src.close()
-            except Exception:  # noqa: BLE001
-                pass
             self.log(err, "error")
         else:
             self.log(f"Connected: {src.name}", "success")
             self.engine.bar_mode = "manual" if self.settings["colorbar_manual"] else "auto"
-            if self.settings["dual_palette_box"]:
-                GLib.timeout_add(300, lambda: self.live.ensure_dual_rect() and False)
-            if self.settings["split_view"]:
-                GLib.timeout_add(300, lambda: self.live.ensure_zoom_rect() and False)
+            self.colorbar.sync_mode()
+            if isinstance(src, sources.RecordingSource):
+                self.pb_speed.set_value(1.0)
+                self.pb_loop.set_active(True)
         self._update_buttons()
         return False
 
@@ -838,10 +869,14 @@ class IrcamApp(Adw.Application):
                 gf = d.open_finish(res)
             except GLib.Error:
                 return
+            path = gf.get_path() if gf else None
+            if not path:
+                self.log("Please select a local file.", "warning")
+                return
             if self.engine.source:
                 self.disconnect()
             self.camera_dd.set_selected(C.source_names().index(mode))
-            self.connect_camera(gf.get_path())
+            self.connect_camera(path)
         dlg.open(self.win, None, done)
 
     # ================================================================== snapshot / recording
@@ -878,17 +913,21 @@ class IrcamApp(Adw.Application):
             out.mkdir(parents=True, exist_ok=True)
             if s["snapshot_include_view"]:
                 surf = self.render_view()
-                p = out / f"Snapshot_{stamp}.png"
-                surf.write_to_png(str(p))
-                saved.append(p.name)
+                if surf is not None:
+                    p = out / f"Snapshot_{stamp}.png"
+                    surf.write_to_png(str(p))
+                    saved.append(p.name)
             if s["snapshot_raw"]:
                 p = eng.save_raw_snapshot()
                 if p:
                     saved.append(p.name)
-        except OSError as e:
+        except (OSError, cairo.Error) as e:
             self.log(f"Snapshot failed: {e}", "error")
             return
-        self.log(f"Snapshot saved in {out}: {', '.join(saved)}", "success")
+        if saved:
+            self.log(f"Snapshot saved in {out}: {', '.join(saved)}", "success")
+        else:
+            self.log("Nothing saved (enable live view or RAW snapshot in Settings).", "warning")
 
     def _rec_toggled(self, active):
         if active:
@@ -912,11 +951,11 @@ class IrcamApp(Adw.Application):
         cmd = self.settings["screen_capture_cmd"].strip()
         if eng.recording and cmd:
             path = str(Path(self.settings["video_dir"]) / f"ScreenCapture_{E.timestamp()}.mp4")
-            args = [a.replace("%f", path) for a in shlex.split(cmd)]
             try:
+                args = [a.replace("%f", path) for a in shlex.split(cmd)]
                 self._screen_proc = subprocess.Popen(args)
                 self.log(f"Screen capture started: {' '.join(args)}")
-            except OSError as e:
+            except (ValueError, OSError) as e:
                 self.log(f"Screen capture command failed: {e}", "error")
 
     def _stop_screen_capture(self):
@@ -924,6 +963,17 @@ class IrcamApp(Adw.Application):
         self._screen_proc = None
         if p and p.poll() is None:
             p.send_signal(signal.SIGINT)
+            def _reap(proc):
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait()
+            threading.Thread(target=_reap, args=(p,), daemon=True).start()
 
     # ================================================================== windows
     def open_settings(self):
@@ -972,7 +1022,7 @@ class IrcamApp(Adw.Application):
         dlg.present(self.win)
 
     def show_about(self):
-        a = Adw.AboutDialog(application_name="IRCAM Thermal Viewer for Linux", application_icon="camera-video",
+        a = Adw.AboutDialog(application_name="IRCAM Thermal Viewer for Linux", application_icon=APP_ID,
                             developer_name="Linux port of OpenRMH-IRCAM", version=__import__("ircam").__version__,
                             website="https://github.com/Cyclotronic/OpenRMH-IRCAM",
                             comments="Native GTK4 port of the IRCAM Thermal Viewer for InfiRay, Thermal Master, "
@@ -982,7 +1032,12 @@ class IrcamApp(Adw.Application):
         a.present(self.win)
 
     def _on_close(self, *a):
-        self.settings["window_size"] = [self.win.get_width(), self.win.get_height()]
+        if getattr(self, "_status_timer", None):
+            GLib.source_remove(self._status_timer)
+            self._status_timer = None
+        if self.win:
+            self.settings["window_size"] = [self.win.get_width(), self.win.get_height()]
+        self.win = None
         self._stop_screen_capture()
         self.engine.disconnect()
         self.settings.save()
@@ -997,7 +1052,13 @@ def main(argv):
         print("usage: ircam-linux [--demo | --wireless[=HOST]] [SnapShotRAW_*.png | RAWRecording_*.avi]")
         return 0
     demo = "--demo" in argv
-    files = [a for a in argv[1:] if not a.startswith("-") and os.path.isfile(a)]
+    candidates = [a for a in argv[1:] if not a.startswith("-")]
+    files = []
+    for a in candidates:
+        if os.path.isfile(a):
+            files.append(a)
+        else:
+            print(f"ircam-linux: file not found: {a}", file=sys.stderr)
     app = IrcamApp(demo=demo)
     for a in argv[1:]:
         if a == "--wireless" or a.startswith("--wireless="):

@@ -335,15 +335,18 @@ async function onFrame(buf) {
   busy = true;
   try {
     while (buf) {
+      if (buf.byteLength < 6) break;
       const dv = new DataView(buf), u8 = new Uint8Array(buf);
       if (dv.getUint32(0, true) !== 0x43575249) break;   // "IRWC"
       const count = dv.getUint16(4, true), bands = [];
       let off = 6, fid = 0, flags = 0;
       for (let k = 0; k < count; k++) {
+        if (off + 2 > buf.byteLength) break;
         const len = dv.getUint16(off, true), o = off + 2;
+        if (len < 24 || o + len > buf.byteLength) break;
         const codec = u8[o + 5], r0 = dv.getUint16(o + 20, true), cnt = dv.getUint16(o + 22, true);
         flags = dv.getUint16(o + 6, true); fid = dv.getUint32(o + 8, true);
-        if (r0 + cnt <= H) bands.push({ codec, r0, cnt, data: u8.subarray(o + 24, o + len) });
+        if ((codec === 0 || codec === 1) && r0 + cnt <= H) bands.push({ codec, r0, cnt, data: u8.subarray(o + 24, o + len) });
         off = o + len;
       }
       // all bands inflate in parallel; rows missing from a frame keep the previous values
@@ -351,11 +354,11 @@ async function onFrame(buf) {
       const raw = frame && frame.raw.length === W * H ? new Uint16Array(frame.raw) : new Uint16Array(W * H);
       bands.forEach((b, k) => {
         const p = outs[k], n = b.cnt * W, base = b.r0 * W;
+        if (p.length !== 2 * n) return;
         if (b.codec === 0) {
           for (let i = 0; i < n; i++) raw[base + i] = p[2 * i] | (p[2 * i + 1] << 8);
           return;
         }
-        if (p.length !== 2 * n) return;
         for (let y = 0; y < b.cnt; y++) {
           let acc = 0;
           for (let x = 0, i = y * W; x < W; x++, i++) {
@@ -764,8 +767,8 @@ function startRec() {
   const ctx = c.getContext("2d");
   const mr = new MediaRecorder(c.captureStream(25), { mimeType: recType, videoBitsPerSecond: 6e6 });
   rec = { mr, canvas: c, ctx, g, t0: Date.now(), chunks: [], type: recType };
-  mr.ondataavailable = (e) => { if (e.data.size) rec && rec.chunks.push(e.data); };
   const r = rec;
+  mr.ondataavailable = (e) => { if (e.data.size) r.chunks.push(e.data); };
   mr.onstop = () => {
     const blob = new Blob(r.chunks, { type: r.type.split(";")[0] });
     shareOrSave(blob, `thermal_${stamp()}.${r.type.startsWith("video/mp4") ? "mp4" : "webm"}`);

@@ -10,6 +10,20 @@ from .config import config_dir
 
 _DATA = Path(__file__).resolve().parent / "data" / "palettes.npz"
 SIZE = 16384
+_custom_cache = None
+_custom_cache_dir = None
+_custom_version = 0
+
+
+def version():
+    """Monotonic counter bumped whenever custom palettes change (for render caches)."""
+    return _custom_version
+
+
+def _invalidate_custom():
+    global _custom_cache, _custom_version
+    _custom_cache = None
+    _custom_version += 1
 
 
 @lru_cache(maxsize=1)
@@ -27,6 +41,8 @@ def custom_dir():
 
 def stops_to_palette(stops):
     """stops: list of (position 0..1, (r, g, b) 0..255). Linear interpolation."""
+    if not stops:
+        return np.zeros((SIZE, 3), dtype=np.uint8)
     stops = sorted(stops, key=lambda s: s[0])
     pos = np.array([s[0] for s in stops], dtype=np.float64)
     cols = np.array([s[1] for s in stops], dtype=np.float64)
@@ -36,19 +52,27 @@ def stops_to_palette(stops):
 
 
 def custom_palettes():
+    global _custom_cache, _custom_cache_dir
+    d = custom_dir()
+    if _custom_cache is not None and _custom_cache_dir == d:
+        return _custom_cache
     res = {}
-    for f in sorted(custom_dir().glob("*.json")):
+    for f in sorted(d.glob("*.json")):
         try:
-            d = json.loads(f.read_text())
-            res[d["name"]] = stops_to_palette(d["stops"])
+            data = json.loads(f.read_text())
+            if data.get("stops"):
+                res[data["name"]] = stops_to_palette(data["stops"])
         except (OSError, ValueError, KeyError, TypeError):
             continue
+    _custom_cache = res
+    _custom_cache_dir = d
     return res
 
 
 def save_custom(name, stops):
     safe = "".join(c for c in name if c.isalnum() or c in " -_").strip() or "Custom"
     (custom_dir() / f"{safe}.json").write_text(json.dumps({"name": name, "stops": stops}, indent=1))
+    _invalidate_custom()
 
 
 def delete_custom(name):
@@ -58,6 +82,7 @@ def delete_custom(name):
                 f.unlink()
         except (OSError, ValueError):
             pass
+    _invalidate_custom()
 
 
 def names():

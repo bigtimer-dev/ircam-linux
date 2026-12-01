@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import secrets
+import signal
 import socket
 import struct
 import sys
@@ -166,23 +167,25 @@ def cpu_temp():
 
 
 _cpu = {"t": 0.0, "busy": 0, "total": 0, "pct": None}
+_cpu_lock = threading.Lock()
 
 
 def cpu_usage():
     """Whole-system CPU use in % since the previous sample (refreshed at most once a second)."""
-    now = time.monotonic()
-    if now - _cpu["t"] < 1.0:
+    with _cpu_lock:
+        now = time.monotonic()
+        if now - _cpu["t"] < 1.0:
+            return _cpu["pct"]
+        try:
+            f = [int(x) for x in Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:]]
+        except (OSError, ValueError):
+            return None
+        total, idle = sum(f[:8]), f[3] + (f[4] if len(f) > 4 else 0)
+        busy = total - idle
+        if _cpu["total"] and total > _cpu["total"]:
+            _cpu["pct"] = round(100.0 * (busy - _cpu["busy"]) / (total - _cpu["total"]), 1)
+        _cpu.update(t=now, busy=busy, total=total)
         return _cpu["pct"]
-    try:
-        f = [int(x) for x in Path("/proc/stat").read_text().split("\n", 1)[0].split()[1:]]
-    except (OSError, ValueError):
-        return None
-    total, idle = sum(f[:8]), f[3] + (f[4] if len(f) > 4 else 0)
-    busy = total - idle
-    if _cpu["total"] and total > _cpu["total"]:
-        _cpu["pct"] = round(100.0 * (busy - _cpu["busy"]) / (total - _cpu["total"]), 1)
-    _cpu.update(t=now, busy=busy, total=total)
-    return _cpu["pct"]
 
 
 def pisugar_battery():
@@ -230,6 +233,7 @@ class Bridge:
         self.ctrl_port = self.tcp.getsockname()[1]
         self.tap = None
         self.tap_conns = set()
+        self.tap_lock = threading.Lock()
         self.web_viewers = 0          # browsers watching through the tap (reported by ircam-web)
         self.enc_lock = threading.Lock()
         self.enc_key = self.enc_val = None   # newest encoded frame, shared by IRW1 and the tap
@@ -248,9 +252,12 @@ class Bridge:
         self.alive = False
         with self.cond:
             self.cond.notify_all()
-        for s in (self.ctrl_conn, self.tcp, self.udp, self.tap, *list(self.tap_conns)):
+        with self.tap_lock:
+            taps = list(self.tap_conns)
+        for s in (self.ctrl_conn, self.tcp, self.udp, self.tap, *taps):
             hangup(s)
-        self.cam.close()
+        with self.cam_lock:
+            self.cam.close()
 
     def _capture_loop(self):
         while self.alive:
@@ -393,10 +400,11 @@ class Bridge:
                 conn, _ = self.tap.accept()
             except OSError:
                 continue
-            if len(self.tap_conns) >= 4:
-                hangup(conn)
-                continue
-            self.tap_conns.add(conn)
+            with self.tap_lock:
+                if len(self.tap_conns) >= 4:
+                    hangup(conn)
+                    continue
+                self.tap_conns.add(conn)
             threading.Thread(target=self._tap_serve, args=(conn,), daemon=True).start()
 
     @staticmethod
@@ -424,7 +432,8 @@ class Bridge:
                     self._tap_send(conn, lock, b"J", json.dumps(reply, separators=(",", ":")).encode())
             except (OSError, P.ProtocolError):
                 pass
-            hangup(conn)
+            finally:
+                hangup(conn)
 
         threading.Thread(target=commands, daemon=True).start()
         last_id = None
@@ -442,7 +451,8 @@ class Bridge:
         except OSError:
             pass
         finally:
-            self.tap_conns.discard(conn)
+            with self.tap_lock:
+                self.tap_conns.discard(conn)
             hangup(conn)
             log.info("tap client gone")
 
@@ -452,14 +462,20 @@ class Bridge:
             return {"ok": True, **self.status(), "high": self.high, "can_range": bool(self.cam.can_range),
                     "model": self.cam.model}
         if cmd == "viewers":
-            self.web_viewers = max(0, int(msg.get("n", 0) or 0))
+            try:
+                self.web_viewers = max(0, int(msg.get("n", 0) or 0))
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "invalid viewers count"}
             return {"ok": True}
         if cmd == "set_range":
-            if not self.cam.can_range:
-                return {"ok": False, "error": "range switching unavailable"}
             high = bool(msg.get("high"))
             with self.cam_lock:
-                self.cam.set_high_range(high)
+                if not self.cam.can_range:
+                    return {"ok": False, "error": "range switching unavailable"}
+                try:
+                    self.cam.set_high_range(high)
+                except Exception as e:  # noqa: BLE001
+                    return {"ok": False, "error": str(e)}
             self.high = high
             log.info("range set to %s (browser viewer)", "high" if high else "low")
             return {"ok": True, "high": high}
@@ -501,13 +517,17 @@ class Bridge:
         if self.session is None:
             return {"ok": False, "error": "send hello first"}
         if cmd == "start":
-            codec = int(msg.get("codec", P.CODEC_ZLIB))
+            try:
+                codec = int(msg.get("codec", P.CODEC_ZLIB))
+                fps_limit = float(msg.get("fps_limit", 0) or 0)
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "invalid start parameters"}
             if codec not in P.CODECS:
                 return {"ok": False, "error": f"unsupported codec {codec}"}
             self.session.update(codec=codec, full_frame=bool(msg.get("full_frame", False)),
-                                fps_limit=float(msg.get("fps_limit", 0) or 0))
-            self.streaming = True
+                                fps_limit=max(0.0, fps_limit))
             self.last_sub = time.monotonic()
+            self.streaming = True
             return {"ok": True}
         if cmd == "stop":
             self.streaming = False
@@ -515,17 +535,23 @@ class Bridge:
         if cmd == "ping":
             return {"ok": True, "t": msg.get("t"), "bridge_us": now_us()}
         if cmd == "get_range":
-            if not self.cam.can_range:
-                return {"ok": False, "error": "range switching unavailable"}
             with self.cam_lock:
-                self.high = bool(self.cam.high_range())
+                if not self.cam.can_range:
+                    return {"ok": False, "error": "range switching unavailable"}
+                try:
+                    self.high = bool(self.cam.high_range())
+                except Exception as e:  # noqa: BLE001
+                    return {"ok": False, "error": str(e)}
             return {"ok": True, "high": self.high}
         if cmd == "set_range":
-            if not self.cam.can_range:
-                return {"ok": False, "error": "range switching unavailable"}
             high = bool(msg.get("high"))
             with self.cam_lock:
-                self.cam.set_high_range(high)
+                if not self.cam.can_range:
+                    return {"ok": False, "error": "range switching unavailable"}
+                try:
+                    self.cam.set_high_range(high)
+                except Exception as e:  # noqa: BLE001
+                    return {"ok": False, "error": str(e)}
             self.high = high
             log.info("range set to %s", "high" if high else "low")
             return {"ok": True, "high": high}
@@ -551,10 +577,12 @@ def main():
                         else "%(asctime)s %(levelname)s %(message)s")
     cam = DemoCamera() if a.demo else RealCamera(a.device)
     br = Bridge(cam, a.bind, a.data_port, a.ctrl_port, a.iface)
+    stop_ev = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop_ev.set())
     br.start(a.status_file, a.tap)
     try:
-        while True:
-            time.sleep(3600)
+        while not stop_ev.wait(3600):
+            pass
     except KeyboardInterrupt:
         pass
     finally:

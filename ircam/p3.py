@@ -32,8 +32,12 @@ class P3Camera:
 
     def open(self):
         self.dev = Device(VID, PID)
-        self.dev.claim(0)
-        self.dev.claim(1)
+        try:
+            self.dev.claim(0)
+            self.dev.claim(1)
+        except Exception:
+            self.close()
+            raise
 
     def _command(self, op_hi, op_lo, param, resp_len=0, byte2=0x81):
         p = bytearray(18)

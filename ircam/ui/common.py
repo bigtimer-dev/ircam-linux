@@ -95,15 +95,20 @@ def add_action(group, name, cb, state=None, param=None):
 
 
 def nice_ticks(lo, hi, n):
+    if not (math.isfinite(lo) and math.isfinite(hi)):
+        return []
     if hi <= lo:
         return [lo]
     raw = (hi - lo) / max(1, n)
     mag = 10 ** math.floor(math.log10(raw))
     step = min((m * mag for m in (1, 2, 2.5, 5, 10) if m * mag >= raw), default=raw)
+    if step <= 0 or not math.isfinite(step):
+        return [lo]
     first = math.ceil(lo / step) * step
     out = []
     v = first
-    while v <= hi + 1e-9:
+    eps = step * 1e-9
+    while v <= hi + eps and len(out) < 1000:
         out.append(round(v, 10))
         v += step
     return out

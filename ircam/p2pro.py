@@ -30,7 +30,10 @@ class P2ProControl:
     def _wait_ready(self, timeout=5.0):
         end = time.monotonic() + timeout
         while True:
-            st = self.dev.control_in(REQ_TYPE_IN, REQ_IN, REQ_VALUE, MB_STATUS, 1)[0]
+            raw = self.dev.control_in(REQ_TYPE_IN, REQ_IN, REQ_VALUE, MB_STATUS, 1)
+            if not raw:
+                raise USBError("short status read from camera")
+            st = raw[0]
             if not st & STATUS_BUSY:
                 return
             if st & STATUS_ERROR:

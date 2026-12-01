@@ -283,23 +283,21 @@ class V4L2Camera:
         req = RequestBuffers(count=nbuf, type=BUF_TYPE_CAPTURE, memory=MEMORY_MMAP)
         _ioctl(self.fd, REQBUFS, req)
         self.buffers = []
-        for i in range(req.count):
-            b = Buffer(index=i, type=BUF_TYPE_CAPTURE, memory=MEMORY_MMAP)
-            _ioctl(self.fd, QUERYBUF, b)
-            mm = mmap.mmap(self.fd, b.length, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE,
-                           offset=b.m.offset)
-            self.buffers.append(mm)
-            _ioctl(self.fd, QBUF, b)
-        _ioctl(self.fd, STREAMON, ct.c_int(BUF_TYPE_CAPTURE))
-        self.streaming = True
-
-    def stop(self):
-        if not self.streaming:
-            return
         try:
-            _ioctl(self.fd, STREAMOFF, ct.c_int(BUF_TYPE_CAPTURE))
-        except OSError:
-            pass
+            for i in range(req.count):
+                b = Buffer(index=i, type=BUF_TYPE_CAPTURE, memory=MEMORY_MMAP)
+                _ioctl(self.fd, QUERYBUF, b)
+                mm = mmap.mmap(self.fd, b.length, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE,
+                               offset=b.m.offset)
+                self.buffers.append(mm)
+                _ioctl(self.fd, QBUF, b)
+            _ioctl(self.fd, STREAMON, ct.c_int(BUF_TYPE_CAPTURE))
+            self.streaming = True
+        except Exception:
+            self._release_buffers()
+            raise
+
+    def _release_buffers(self):
         for mm in self.buffers:
             try:
                 mm.close()
@@ -310,7 +308,16 @@ class V4L2Camera:
             _ioctl(self.fd, REQBUFS, RequestBuffers(count=0, type=BUF_TYPE_CAPTURE, memory=MEMORY_MMAP))
         except OSError:
             pass
-        self.streaming = False
+
+    def stop(self):
+        if self.streaming:
+            try:
+                _ioctl(self.fd, STREAMOFF, ct.c_int(BUF_TYPE_CAPTURE))
+            except OSError:
+                pass
+            self.streaming = False
+        if self.buffers:
+            self._release_buffers()
 
     def read(self, timeout=1.0, want_size=None):
         """Return the newest frame's bytes (or None on timeout). Raises OSError(ENODEV) when

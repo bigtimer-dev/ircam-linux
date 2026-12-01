@@ -82,8 +82,12 @@ class SettingsDialog(Adw.PreferencesDialog):
                     f = d.select_folder_finish(res)
                 except GLib.Error:
                     return
-                self.s[key] = f.get_path()
-                row.set_subtitle(f.get_path())
+                path = f.get_path() if f else None
+                if not path:
+                    self.app.log("Please choose a local folder.", "warning")
+                    return
+                self.s[key] = path
+                row.set_subtitle(path)
             dlg.select_folder(self.app.win, None, done)
         b.connect("clicked", pick)
         row.add_suffix(b)
@@ -98,9 +102,11 @@ class SettingsDialog(Adw.PreferencesDialog):
         devs = v4l2.list_devices()
         items = ["auto"] + [d.path for d in devs]
         labels = ["Automatic"] + [d.label() for d in devs]
+        if s["v4l2_device"] not in items:
+            items.append(s["v4l2_device"])
+            labels.append(f"{s['v4l2_device']} (not connected)")
         row = Adw.ComboRow(title="Device", model=Gtk.StringList.new(labels))
-        if s["v4l2_device"] in items:
-            row.set_selected(items.index(s["v4l2_device"]))
+        row.set_selected(items.index(s["v4l2_device"]))
         row.connect("notify::selected", lambda r, p: self._set("v4l2_device", items[r.get_selected()]))
         g.add(row)
         page.add(g)
@@ -116,9 +122,10 @@ class SettingsDialog(Adw.PreferencesDialog):
 
         g = Adw.PreferencesGroup(title="Temperature Units")
         units = ["C", "F", "K"]
-        g.add(_combo("Display unit", ["Celsius (°C)", "Fahrenheit (°F)", "Kelvin (K)"],
-                     ["Celsius (°C)", "Fahrenheit (°F)", "Kelvin (K)"][units.index(s["temp_unit"])],
-                     lambda v: self.app.set_unit(units[["Celsius (°C)", "Fahrenheit (°F)", "Kelvin (K)"].index(v)])))
+        unit_labels = ["Celsius (°C)", "Fahrenheit (°F)", "Kelvin (K)"]
+        cur_u = units.index(s["temp_unit"]) if s["temp_unit"] in units else 0
+        g.add(_combo("Display unit", unit_labels, unit_labels[cur_u],
+                     lambda v: self.app.set_unit(units[unit_labels.index(v)])))
         page.add(g)
 
         g = Adw.PreferencesGroup(title="Temperature Configuration",
@@ -180,7 +187,7 @@ class SettingsDialog(Adw.PreferencesDialog):
                                  description="Shutter / non-uniformity calibration on a timer or when the camera "
                                              "temperature drifts. Supported by InfiRay T2/T3 (V1 and V2) and Thermal Master P3.")
         g.add(_switch("Periodic calibration", s["auto_cal"], self._auto_cal))
-        g.add(_spin("Period (minutes)", 0.1, 600, 0.5, s["auto_cal_period"], lambda v: self._set("auto_cal_period", v)))
+        g.add(_spin("Period (minutes)", 0.1, 600, 0.5, s["auto_cal_period"], self._auto_cal_period))
         g.add(_switch("Calibrate on temperature drift", s["drift_cal"], lambda v: self._set("drift_cal", v)))
         g.add(_spin("Drift threshold (degrees)", 0.1, 20, 0.1, s["drift_cal_value"], lambda v: self._set("drift_cal_value", v)))
         page.add(g)
@@ -196,6 +203,12 @@ class SettingsDialog(Adw.PreferencesDialog):
         self.s["auto_cal"] = v
         self.app.engine.auto_cal_next = time.monotonic() + self.s["auto_cal_period"] * 60
 
+    def _auto_cal_period(self, v):
+        import time
+        self.s["auto_cal_period"] = v
+        if self.s["auto_cal"]:
+            self.app.engine.auto_cal_next = time.monotonic() + v * 60
+
     # --------------------------------------------------------------- files
     def _files_page(self):
         s = self.s
@@ -207,7 +220,7 @@ class SettingsDialog(Adw.PreferencesDialog):
         g.add(_switch("Save RAW snapshot data", s["snapshot_raw"], lambda v: self._set("snapshot_raw", v),
                       "SnapShotRAW_[time].png, can be reopened in Snapshot Analysis Mode"))
         g.add(_combo("Full frame data delimiter", [d[1] for d in DELIMS],
-                     dict(DELIMS)[s["frame_csv_delimiter"]],
+                     dict(DELIMS).get(s["frame_csv_delimiter"], DELIMS[0][1]),
                      lambda v: self._set("frame_csv_delimiter", [d[0] for d in DELIMS if d[1] == v][0])))
         page.add(g)
         g = Adw.PreferencesGroup(title="Video Recording")
@@ -251,7 +264,7 @@ class SettingsDialog(Adw.PreferencesDialog):
         g.add(_spin("Duration minutes", 0, 59, 1, s["log_minutes"], lambda v: self._set("log_minutes", int(v)), 0))
         g.add(_spin("Duration seconds", 0, 59, 1, s["log_seconds"], lambda v: self._set("log_seconds", int(v)), 0,
                     "A total of 0 logs until stopped"))
-        g.add(_combo("Delimiter", [d[1] for d in DELIMS], dict(DELIMS)[s["log_delimiter"]],
+        g.add(_combo("Delimiter", [d[1] for d in DELIMS], dict(DELIMS).get(s["log_delimiter"], DELIMS[0][1]),
                      lambda v: self._set("log_delimiter", [d[0] for d in DELIMS if d[1] == v][0])))
         page.add(g)
         return page
@@ -271,16 +284,15 @@ class SettingsDialog(Adw.PreferencesDialog):
         names = E.data_source_names()
         for i, a in enumerate(s["alarms"]):
             exp = Adw.ExpanderRow(title=f"Alarm {i + 1}", subtitle=f"{a['source']} · {a['type']}")
-            exp.set_show_enable_switch(True)
-            exp.set_enable_expansion(a["enabled"])
-            exp.connect("notify::enable-expansion", lambda r, p, d=a: d.__setitem__("enabled", r.get_enable_expansion()))
             upd = lambda e=exp, d=a: e.set_subtitle(f"{d['source']} · {d['type']}")
-            exp.add_row(_combo("Source", names, a["source"], lambda v, d=a, u=upd: (d.__setitem__("source", v), u())))
-            exp.add_row(_combo("Type", E.ALARM_TYPES, a["type"], lambda v, d=a, u=upd: (d.__setitem__("type", v), u()),
+            rearm = lambda k=i: self.app.engine.reset_alarm_event(k)
+            exp.add_row(_switch("Enabled", a["enabled"], lambda v, d=a, r=rearm: (d.__setitem__("enabled", v), r())))
+            exp.add_row(_combo("Source", names, a["source"], lambda v, d=a, u=upd, r=rearm: (d.__setitem__("source", v), u(), r())))
+            exp.add_row(_combo("Type", E.ALARM_TYPES, a["type"], lambda v, d=a, u=upd, r=rearm: (d.__setitem__("type", v), u(), r()),
                                "Above: ≥ high · Below: ≤ low · Window: outside low…high"))
-            exp.add_row(_spin("Low threshold", -273, 3000, 0.5, a["low"], lambda v, d=a: d.__setitem__("low", v)))
-            exp.add_row(_spin("High threshold", -273, 3000, 0.5, a["high"], lambda v, d=a: d.__setitem__("high", v)))
-            exp.add_row(_combo("Trigger action", E.EVENTS, a["action"], lambda v, d=a, k=i: (d.__setitem__("action", v), self.app.engine.reset_alarm_event(k))))
+            exp.add_row(_spin("Low threshold", -273, 3000, 0.5, a["low"], lambda v, d=a, r=rearm: (d.__setitem__("low", v), r())))
+            exp.add_row(_spin("High threshold", -273, 3000, 0.5, a["high"], lambda v, d=a, r=rearm: (d.__setitem__("high", v), r())))
+            exp.add_row(_combo("Trigger action", E.EVENTS, a["action"], lambda v, d=a, r=rearm: (d.__setitem__("action", v), r())))
             g.add(exp)
         page.add(g)
         return page
@@ -301,9 +313,7 @@ class SettingsDialog(Adw.PreferencesDialog):
         g = Adw.PreferencesGroup()
         for i, t in enumerate(s["triggers"]):
             exp = Adw.ExpanderRow(title=f"Trigger {i + 1}", subtitle=t["event"])
-            exp.set_show_enable_switch(True)
-            exp.set_enable_expansion(t["enabled"])
-            exp.connect("notify::enable-expansion", lambda r, p, d=t: d.__setitem__("enabled", r.get_enable_expansion()))
+            exp.add_row(_switch("Enabled", t["enabled"], lambda v, d=t: d.__setitem__("enabled", v)))
             exp.add_row(_combo("Event", E.EVENTS, t["event"], lambda v, d=t, e=exp: (d.__setitem__("event", v), e.set_subtitle(v))))
             exp.add_row(_spin("Period (s)", 0.1, 86400, 1, t["period"], lambda v, d=t: d.__setitem__("period", v)))
             exp.add_row(_switch("Run once", t["once"], lambda v, d=t: d.__setitem__("once", v)))

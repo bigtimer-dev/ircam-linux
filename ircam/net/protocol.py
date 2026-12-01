@@ -63,10 +63,11 @@ def _encode_zlib(rows):
 def _decode_zlib(payload, nrows, width):
     n = nrows * width
     try:
-        raw = zlib.decompress(payload)
+        dec = zlib.decompressobj()
+        raw = dec.decompress(payload, 2 * n + 1)
     except zlib.error as e:
         raise ProtocolError(f"bad zlib band: {e}") from None
-    if len(raw) != 2 * n:
+    if len(raw) != 2 * n or dec.unconsumed_tail:
         raise ProtocolError("zlib band has the wrong size")
     b = np.frombuffer(raw, np.uint8)
     z = (b[:n].astype(np.uint16) << 8) | b[n:]
@@ -99,6 +100,8 @@ def packetize(rows, frame_id, ts_us, codec=CODEC_ZLIB, flags=0):
     out = []
     rows = np.ascontiguousarray(rows, dtype=np.uint16)
     n, w = rows.shape
+    if codec not in BAND_ROWS:
+        raise ProtocolError(f"unknown codec {codec}")
     step = BAND_ROWS[codec]
     if codec == CODEC_ZLIB:
         # delta/zigzag work row by row, so the planes of any band are slices of the whole frame's
